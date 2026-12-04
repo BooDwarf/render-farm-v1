@@ -1,17 +1,20 @@
+import hmac
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Header, HTTPException
 
-from app.api.deps import JobServiceDep, SettingsDep
+from app.api.deps import DBSessionDep, JobServiceDep, SettingsDep, StorageDep
 from app.core.security import verify_worker_callback_token
+from app.schemas.payment import CleanupResponse
 from app.schemas.worker import (
     WorkerCompleteCallbackRequest,
     WorkerFrameCallbackRequest,
     WorkerStageCallbackRequest,
 )
+from app.services.cleanup_service import CleanupService
 
-router = APIRouter(prefix="/api/v1/internal/jobs", tags=["internal-worker"])
+router = APIRouter(tags=["internal-worker"])
 
 
 def _verify_callback_auth(
@@ -27,7 +30,20 @@ def _verify_callback_auth(
         raise HTTPException(status_code=403, detail="Invalid or expired worker callback token.")
 
 
-@router.post("/{job_id}/frames/{frame_number}")
+def _verify_cleanup_auth(
+    *,
+    expected_token: str,
+    x_internal_token: str | None,
+    authorization: str | None,
+) -> None:
+    provided: str | None = x_internal_token
+    if not provided and authorization and authorization.lower().startswith("bearer "):
+        provided = authorization[7:].strip()
+    if not provided or not hmac.compare_digest(provided, expected_token):
+        raise HTTPException(status_code=403, detail="Token interno de limpeza inválido ou ausente.")
+
+
+@router.post("/api/v1/internal/jobs/{job_id}/frames/{frame_number}")
 async def report_frame_progress(
     job_id: UUID,
     frame_number: int,
@@ -49,7 +65,7 @@ async def report_frame_progress(
     }
 
 
-@router.post("/{job_id}/stage")
+@router.post("/api/v1/internal/jobs/{job_id}/stage")
 async def report_job_stage(
     job_id: UUID,
     payload: WorkerStageCallbackRequest,
@@ -66,7 +82,7 @@ async def report_job_stage(
     return {"job_id": str(job.id), "status": job.status}
 
 
-@router.post("/{job_id}/complete")
+@router.post("/api/v1/internal/jobs/{job_id}/complete")
 async def report_job_complete(
     job_id: UUID,
     payload: WorkerCompleteCallbackRequest,
@@ -86,3 +102,26 @@ async def report_job_complete(
         "quoted_price_cents": job.quoted_price_cents,
         "max_budget_sec": job.max_budget_sec,
     }
+
+
+@router.post("/api/v1/internal/cleanup", response_model=CleanupResponse)
+@router.post("/internal/cleanup", response_model=CleanupResponse, include_in_schema=False)
+async def trigger_expired_cleanup(
+    session: DBSessionDep,
+    storage: StorageDep,
+    settings: SettingsDep,
+    x_internal_token: Annotated[str | None, Header(alias="X-Internal-Token")] = None,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+) -> CleanupResponse:
+    _verify_cleanup_auth(
+        expected_token=settings.internal_cleanup_token,
+        x_internal_token=x_internal_token,
+        authorization=authorization,
+    )
+    service = CleanupService(session=session, storage=storage)
+    result = await service.cleanup_expired_jobs()
+    return CleanupResponse(
+        expired_jobs_count=result.expired_jobs_count,
+        deleted_objects_count=result.deleted_objects_count,
+        expired_job_ids=result.expired_job_ids,
+    )

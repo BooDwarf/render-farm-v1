@@ -1,8 +1,9 @@
+import logging
 from uuid import UUID
 
 from fastapi import APIRouter, Request
 
-from app.api.deps import JobAccessTokenDep, JobServiceDep, StorageDep
+from app.api.deps import JobAccessTokenDep, JobServiceDep, PaymentServiceDep, StorageDep
 from app.schemas.job import (
     ConfirmUploadResponse,
     CreateJobRequest,
@@ -13,6 +14,10 @@ from app.schemas.job import (
     PresignedUploadSchema,
     StartPreviewResponse,
 )
+from app.schemas.payment import PaymentSyncResponse, PixPaymentResponse
+from app.services.payment_service import should_auto_poll_payment
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
@@ -107,14 +112,79 @@ async def start_preview(
     )
 
 
+@router.post("/{job_id}/payments/pix", response_model=PixPaymentResponse, status_code=201)
+async def create_pix_payment(
+    job_id: UUID,
+    access_token: JobAccessTokenDep,
+    payment_service: PaymentServiceDep,
+) -> PixPaymentResponse:
+    payment = await payment_service.create_pix_payment(job_id, access_token)
+    return PixPaymentResponse(
+        payment_id=payment.id,
+        job_id=payment.job_id,
+        gateway=payment.gateway,
+        external_payment_id=payment.external_payment_id,
+        amount_cents=payment.amount_cents,
+        status=payment.status,
+        pix_qr_code=payment.pix_qr_code,
+        pix_copy_paste=payment.pix_copy_paste,
+        paid_at=payment.paid_at,
+        created_at=payment.created_at,
+    )
+
+
+@router.post("/{job_id}/payments/sync", response_model=PaymentSyncResponse)
+async def sync_pix_payment(
+    job_id: UUID,
+    access_token: JobAccessTokenDep,
+    payment_service: PaymentServiceDep,
+) -> PaymentSyncResponse:
+    result = await payment_service.sync_job_payment(job_id, access_token)
+    return PaymentSyncResponse(
+        job_id=result.job.id,
+        job_status=result.job.status,
+        payment_id=result.payment.id,
+        payment_status=result.payment.status,
+        dispatched=result.dispatched,
+    )
+
+
+@router.post("/{job_id}/payments/mock-approve", response_model=PaymentSyncResponse)
+async def mock_approve_pix_payment(
+    job_id: UUID,
+    access_token: JobAccessTokenDep,
+    payment_service: PaymentServiceDep,
+) -> PaymentSyncResponse:
+    """Dev-only endpoint (PAYMENT_GATEWAY=mock, non-prod) to simulate Pix approval."""
+    result = await payment_service.mock_approve_payment_dev_only(job_id, access_token)
+    return PaymentSyncResponse(
+        job_id=result.job.id,
+        job_status=result.job.status,
+        payment_id=result.payment.id,
+        payment_status=result.payment.status,
+        dispatched=result.dispatched,
+    )
+
+
 @router.get("/{job_id}", response_model=JobDetailResponse)
 async def get_job(
     job_id: UUID,
     access_token: JobAccessTokenDep,
     service: JobServiceDep,
+    payment_service: PaymentServiceDep,
     storage: StorageDep,
 ) -> JobDetailResponse:
     job = await service.get_authorized_job(job_id, access_token, with_relations=True)
+
+    # Active polling fallback if AWAITING_PAYMENT for >15s without webhook arrival
+    latest_payment = job.payments[-1] if job.payments else None
+    if should_auto_poll_payment(job, latest_payment):
+        try:
+            await payment_service.sync_job_payment(job.id, access_token)
+            job = await service.get_authorized_job(job_id, access_token, with_relations=True)
+            latest_payment = job.payments[-1] if job.payments else None
+        except Exception:
+            logger.warning("Active payment polling failed transiently for job %s", job.id)
 
     frame_items: list[JobFrameResponse] = []
     for frame in job.frames:
@@ -140,6 +210,23 @@ async def get_job(
         )
         output_download_url = dl.url
 
+    latest_payment_dto = (
+        PixPaymentResponse(
+            payment_id=latest_payment.id,
+            job_id=latest_payment.job_id,
+            gateway=latest_payment.gateway,
+            external_payment_id=latest_payment.external_payment_id,
+            amount_cents=latest_payment.amount_cents,
+            status=latest_payment.status,
+            pix_qr_code=latest_payment.pix_qr_code,
+            pix_copy_paste=latest_payment.pix_copy_paste,
+            paid_at=latest_payment.paid_at,
+            created_at=latest_payment.created_at,
+        )
+        if latest_payment is not None
+        else None
+    )
+
     return JobDetailResponse(
         id=job.id,
         status=job.status,
@@ -161,4 +248,5 @@ async def get_job(
         created_at=job.created_at,
         updated_at=job.updated_at,
         frames=frame_items,
+        latest_payment=latest_payment_dto,
     )

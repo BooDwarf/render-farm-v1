@@ -9,6 +9,7 @@ from app.api.routes.health import router as health_router
 from app.api.routes.internal import router as internal_router
 from app.api.routes.jobs import router as jobs_router
 from app.api.routes.local_storage import router as local_storage_router
+from app.api.routes.webhooks import router as webhooks_router
 from app.core.config import get_settings
 from app.core.exceptions import (
     DomainError,
@@ -82,7 +83,9 @@ def create_app() -> FastAPI:
         return JSONResponse(status_code=400, content={"detail": str(exc)})
 
     app.include_router(health_router)
-    app.include_router(jobs_router)
+    app.include_router(jobs_router, prefix="/api/v1")
+    app.include_router(jobs_router, include_in_schema=False)
+    app.include_router(webhooks_router)
     app.include_router(internal_router)
     app.include_router(local_storage_router)
     return app

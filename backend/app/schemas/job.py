@@ -4,6 +4,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.schemas.payment import PixPaymentResponse
+
 
 class CreateJobRequest(BaseModel):
     customer_email: str = Field(..., min_length=5, max_length=320)
@@ -88,3 +90,4 @@ class JobDetailResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     frames: list[JobFrameResponse] = Field(default_factory=list)
+    latest_payment: PixPaymentResponse | None = None
