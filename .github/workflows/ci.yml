@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  backend:
+    name: Backend (Python 3.13 + PostgreSQL 16)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: renderfarm
+          POSTGRES_PASSWORD: renderfarm
+          POSTGRES_DB: renderfarm_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U renderfarm -d renderfarm_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      DATABASE_URL: postgresql+asyncpg://renderfarm:renderfarm@localhost:5432/renderfarm_test
+      TEST_DATABASE_URL: postgresql+asyncpg://renderfarm:renderfarm@localhost:5432/renderfarm_test
+      APP_ENV: test
+      SECRET_KEY: ci-test-secret-key-at-least-32-chars
+      INTERNAL_CLEANUP_TOKEN: ci-cleanup-token
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Lint with ruff
+        run: ruff check app worker alembic tests scripts
+
+      - name: Run Alembic migrations against PostgreSQL 16
+        run: alembic upgrade head
+
+      - name: Run pytest suite (including real PostgreSQL persistence tests)
+        run: pytest -v
+
+  frontend:
+    name: Frontend (Node 22 + Vite Build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+      - name: Production build
+        run: npm run build
