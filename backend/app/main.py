@@ -6,6 +6,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.routes.health import router as health_router
+from app.api.routes.jobs import router as jobs_router
+from app.api.routes.local_storage import router as local_storage_router
 from app.core.config import get_settings
 from app.core.exceptions import (
     DomainError,
@@ -17,6 +19,7 @@ from app.core.exceptions import (
 )
 from app.core.logging import configure_logging
 from app.db.session import dispose_engine
+from app.services.inspection_service import InspectionExecutionError
 
 
 @asynccontextmanager
@@ -67,11 +70,19 @@ def create_app() -> FastAPI:
     async def handle_file_validation(_request: Request, exc: FileValidationError) -> JSONResponse:
         return JSONResponse(status_code=422, content={"detail": str(exc)})
 
+    @app.exception_handler(InspectionExecutionError)
+    async def handle_inspection_error(
+        _request: Request, exc: InspectionExecutionError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+
     @app.exception_handler(DomainError)
     async def handle_domain_error(_request: Request, exc: DomainError) -> JSONResponse:
         return JSONResponse(status_code=400, content={"detail": str(exc)})
 
     app.include_router(health_router)
+    app.include_router(jobs_router)
+    app.include_router(local_storage_router)
     return app
 
 
