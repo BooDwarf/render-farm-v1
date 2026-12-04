@@ -47,8 +47,12 @@ class Settings(BaseSettings):
     render_provider: Literal["local", "modal"] = "local"
     blender_executable: str = Field(default="blender")
     blender_cycles_device: Literal["OPTIX", "CUDA", "CPU"] = "OPTIX"
+    modal_app_name: str = "render-farm-cycles-worker"
+    modal_function_name: str = "run_cycles_render"
     modal_blender_version: str = "5.3.0"
-    modal_gpu_type: str = "L4"
+    modal_blender_executable: str = "/usr/local/bin/blender"
+    modal_gpu_type: Literal["L4", "L40S"] = "L4"
+    modal_function_timeout_seconds: int = 3600
 
     # Strict Timeouts (seconds)
     inspect_timeout_seconds: int = 30

@@ -12,8 +12,7 @@ import logging
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.db.session import dispose_engine, get_session_factory
-from app.providers.storage.local import LocalStorageProvider
-from app.providers.storage.r2 import R2StorageProvider
+from app.providers.factory import create_storage_provider
 from app.services.cleanup_service import CleanupService
 
 logger = logging.getLogger("scripts.run_cleanup")
@@ -22,11 +21,7 @@ logger = logging.getLogger("scripts.run_cleanup")
 async def run_cleanup() -> None:
     settings = get_settings()
     configure_logging(debug=settings.app_debug)
-    storage = (
-        R2StorageProvider(settings)
-        if settings.storage_provider == "r2"
-        else LocalStorageProvider(settings)
-    )
+    storage = create_storage_provider(settings)
 
     session_factory = get_session_factory()
     try:

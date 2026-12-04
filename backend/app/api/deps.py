@@ -5,14 +5,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.db.session import get_db_session
+from app.providers.factory import (
+    create_payment_gateway,
+    create_render_provider,
+    create_storage_provider,
+)
 from app.providers.payment.base import PaymentGateway
-from app.providers.payment.mercadopago_pix import MercadoPagoPixGateway
-from app.providers.payment.mock_pix import MockPixGateway
 from app.providers.render.base import RenderProvider
-from app.providers.render.local import LocalRenderProvider
 from app.providers.storage.base import StorageProvider
-from app.providers.storage.local import LocalStorageProvider
-from app.providers.storage.r2 import R2StorageProvider
 from app.services.inspection_service import run_blender_inspection
 from app.services.job_service import InspectRunner, JobService
 from app.services.payment_service import PaymentService
@@ -22,20 +22,15 @@ SettingsDep = Annotated[Settings, Depends(get_settings)]
 
 
 def get_storage_provider(settings: SettingsDep) -> StorageProvider:
-    if settings.storage_provider == "r2":
-        return R2StorageProvider(settings)
-    return LocalStorageProvider(settings)
+    return create_storage_provider(settings)
 
 
 def get_render_provider(settings: SettingsDep) -> RenderProvider:
-    # ModalProvider will be wired in Milestone 5
-    return LocalRenderProvider(settings)
+    return create_render_provider(settings)
 
 
 def get_payment_gateway(settings: SettingsDep) -> PaymentGateway:
-    if settings.payment_gateway == "mercadopago":
-        return MercadoPagoPixGateway(settings)
-    return MockPixGateway(settings)
+    return create_payment_gateway(settings)
 
 
 def get_inspect_runner() -> InspectRunner:
