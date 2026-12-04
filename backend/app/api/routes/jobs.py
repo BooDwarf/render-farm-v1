@@ -11,6 +11,7 @@ from app.schemas.job import (
     JobDetailResponse,
     JobFrameResponse,
     PresignedUploadSchema,
+    StartPreviewResponse,
 )
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
@@ -85,6 +86,27 @@ async def inspect_job(
     )
 
 
+@router.post("/{job_id}/preview", response_model=StartPreviewResponse, status_code=202)
+async def start_preview(
+    job_id: UUID,
+    request: Request,
+    access_token: JobAccessTokenDep,
+    service: JobServiceDep,
+) -> StartPreviewResponse:
+    job = await service.start_preview(
+        job_id,
+        access_token,
+        client_ip=_extract_client_ip(request),
+    )
+    return StartPreviewResponse(
+        job_id=job.id,
+        status=job.status,
+        sample_frames=list(job.sample_frames_json or []),
+        provider_name=job.provider_name or "local",
+        provider_job_id=job.provider_job_id or "",
+    )
+
+
 @router.get("/{job_id}", response_model=JobDetailResponse)
 async def get_job(
     job_id: UUID,
@@ -110,6 +132,14 @@ async def get_job(
             )
         )
 
+    output_download_url: str | None = None
+    if job.r2_output_key:
+        dl = await storage.generate_presigned_download_url(
+            job.r2_output_key,
+            download_filename=f"render_{job.id}.zip",
+        )
+        output_download_url = dl.url
+
     return JobDetailResponse(
         id=job.id,
         status=job.status,
@@ -125,6 +155,7 @@ async def get_job(
         quoted_price_cents=job.quoted_price_cents,
         max_budget_sec=job.max_budget_sec,
         provider_name=job.provider_name,
+        output_download_url=output_download_url,
         error_message=job.error_message,
         expires_at=job.expires_at,
         created_at=job.created_at,
