@@ -5,6 +5,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.db.session import get_db_session
+from app.providers.render.base import RenderProvider
+from app.providers.render.local import LocalRenderProvider
 from app.providers.storage.base import StorageProvider
 from app.providers.storage.local import LocalStorageProvider
 from app.providers.storage.r2 import R2StorageProvider
@@ -21,11 +23,17 @@ def get_storage_provider(settings: SettingsDep) -> StorageProvider:
     return LocalStorageProvider(settings)
 
 
+def get_render_provider(settings: SettingsDep) -> RenderProvider:
+    # ModalProvider will be wired in Milestone 5
+    return LocalRenderProvider(settings)
+
+
 def get_inspect_runner() -> InspectRunner:
     return run_blender_inspection
 
 
 StorageDep = Annotated[StorageProvider, Depends(get_storage_provider)]
+RenderProviderDep = Annotated[RenderProvider, Depends(get_render_provider)]
 InspectRunnerDep = Annotated[InspectRunner, Depends(get_inspect_runner)]
 
 
@@ -33,12 +41,14 @@ def get_job_service(
     session: DBSessionDep,
     storage: StorageDep,
     settings: SettingsDep,
+    render_provider: RenderProviderDep,
     inspect_runner: InspectRunnerDep,
 ) -> JobService:
     return JobService(
         session=session,
         storage=storage,
         settings=settings,
+        render_provider=render_provider,
         inspect_runner=inspect_runner,
     )
 

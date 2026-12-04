@@ -89,6 +89,52 @@ class FrameRepository:
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 
+    async def get_by_job_and_number(self, job_id: UUID, frame_number: int) -> JobFrame | None:
+        stmt = select(JobFrame).where(
+            JobFrame.job_id == job_id,
+            JobFrame.frame_number == frame_number,
+        )
+        result = await self.session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def upsert_frame(
+        self,
+        *,
+        job_id: UUID,
+        frame_number: int,
+        status: str,
+        is_sample: bool,
+        r2_clean_key: str | None = None,
+        r2_watermarked_key: str | None = None,
+        pure_render_sec: float | None = None,
+    ) -> JobFrame:
+        existing = await self.get_by_job_and_number(job_id, frame_number)
+        if existing is None:
+            frame = JobFrame(
+                job_id=job_id,
+                frame_number=frame_number,
+                status=status,
+                is_sample=is_sample,
+                r2_clean_key=r2_clean_key,
+                r2_watermarked_key=r2_watermarked_key,
+                pure_render_sec=pure_render_sec,
+            )
+            self.session.add(frame)
+            await self.session.flush()
+            return frame
+
+        existing.status = status
+        if is_sample:
+            existing.is_sample = True
+        if r2_clean_key is not None:
+            existing.r2_clean_key = r2_clean_key
+        if r2_watermarked_key is not None:
+            existing.r2_watermarked_key = r2_watermarked_key
+        if pure_render_sec is not None:
+            existing.pure_render_sec = pure_render_sec
+        await self.session.flush()
+        return existing
+
 
 class PaymentRepository:
     def __init__(self, session: AsyncSession) -> None:

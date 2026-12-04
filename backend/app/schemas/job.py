@@ -51,6 +51,14 @@ class InspectJobResponse(BaseModel):
     error_message: str | None = None
 
 
+class StartPreviewResponse(BaseModel):
+    job_id: UUID
+    status: str
+    sample_frames: list[int]
+    provider_name: str
+    provider_job_id: str
+
+
 class JobFrameResponse(BaseModel):
     frame_number: int
     status: str
@@ -74,6 +82,7 @@ class JobDetailResponse(BaseModel):
     quoted_price_cents: int | None = None
     max_budget_sec: float | None = None
     provider_name: str | None = None
+    output_download_url: str | None = None
     error_message: str | None = None
     expires_at: datetime | None = None
     created_at: datetime
