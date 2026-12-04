@@ -29,6 +29,9 @@ dev = [
     "aiosqlite>=0.20.0,<0.22.0",
     "ruff>=0.6.0,<1.0.0",
 ]
+cloud = [
+    "modal>=0.65.0",
+]
 
 [tool.setuptools.packages.find]
 where = ["."]
