@@ -1,16 +1,13 @@
-import {
-  CheckCircle2,
-  Clock,
-  Eye,
-  Loader2,
-  QrCode,
-  Recycle,
-  Shield,
-  X,
-} from "lucide-react";
+import { X } from "lucide-react";
 import { useState } from "react";
 import type { JobDetail, JobFrameItem } from "../api/types";
-import { formatBrlFromCents, formatDurationSec } from "../utils/format";
+import { formatBrlFromCents, formatDurationSec, formatSecondsPt } from "../utils/format";
+import { Button } from "./ui/Button";
+import { KeyValueList } from "./ui/KeyValueList";
+import { Message } from "./ui/Message";
+import { Panel } from "./ui/Panel";
+import { Progress } from "./ui/Progress";
+import { Stepper } from "./ui/Stepper";
 
 interface PreviewApprovalProps {
   job: JobDetail;
@@ -28,222 +25,242 @@ export function PreviewApproval({
   const [zoomFrame, setZoomFrame] = useState<JobFrameItem | null>(null);
 
   const isPreviewing = job.status === "PREVIEWING";
+  const report = job.inspection;
   const sampleFrames = job.frames.filter((f) => f.is_sample);
   const renderedSampleFrames = sampleFrames.filter((f) => f.status === "RENDERED");
   const previewImages = sampleFrames.filter((f) => f.watermarked_url);
-  const totalFrames = job.inspection?.total_frames ?? job.frames.length;
+  const totalFrames = report?.total_frames ?? job.frames.length;
   const isStill = totalFrames === 1;
   const remainingFrames = isStill ? 1 : Math.max(0, totalFrames - renderedSampleFrames.length);
 
+  const effectiveResX = report
+    ? Math.round((report.resolution_x * report.resolution_percentage) / 100)
+    : null;
+  const effectiveResY = report
+    ? Math.round((report.resolution_y * report.resolution_percentage) / 100)
+    : null;
+
+  const sceneSummaryLine = report
+    ? [
+        report.render_engine === "CYCLES" ? "Cycles" : report.render_engine,
+        `Blender ${report.file_blender_version || report.blender_version}`,
+        effectiveResX && effectiveResY ? `${effectiveResX} × ${effectiveResY}` : null,
+        totalFrames === 1 ? "1\u00A0quadro" : `${totalFrames}\u00A0quadros`,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : job.original_filename;
+
   if (isPreviewing) {
-    const doneSamples = sampleFrames.filter((f) => f.watermarked_url || f.status === "RENDERED").length;
+    const doneSamples = sampleFrames.filter(
+      (f) => f.watermarked_url || f.status === "RENDERED",
+    ).length;
     const expectedSamples = job.sample_frames?.length || sampleFrames.length || 1;
+    const pct = Math.max(10, Math.round((doneSamples / expectedSamples) * 100));
+
     return (
-      <div className="space-y-6 py-8 text-center">
-        <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-orange-500/15 text-orange-400">
-          <Loader2 className="h-7 w-7 animate-spin" />
+      <>
+        <div className="pagehead">
+          <p className="eyebrow">Etapa 3 de 5</p>
+          <h1 className="h1">Gerando prévias</h1>
+          <p className="lead">{sceneSummaryLine}</p>
         </div>
-        <div className="space-y-1">
-          <h2 className="text-lg font-semibold text-slate-100">
-            Renderizando prévias visuais na GPU...
-          </h2>
-          <p className="mx-auto max-w-lg text-sm text-slate-400">
-            Estamos medindo o tempo puro do Cycles (descontando abertura e BVH) para calcular seu
-            orçamento transparente. Esta página atualiza automaticamente.
-          </p>
+
+        <Stepper currentStep={3} />
+
+        <div className="layout">
+          <main className="layout__main">
+            <Panel>
+              <Progress
+                label={`${doneSamples} de ${expectedSamples} quadros de amostra`}
+                percent={pct}
+              />
+              <p className="caption" style={{ color: "var(--text-2)" }}>
+                Medindo o tempo real de renderização para calcular o valor fechado. Esta página
+                atualiza automaticamente.
+              </p>
+            </Panel>
+          </main>
+
+          <aside className="aside">
+            <section className="sidecard" aria-label="Resumo do arquivo">
+              <h2 className="h2">Resumo do arquivo</h2>
+              <KeyValueList
+                items={[
+                  {
+                    label: "Arquivo",
+                    value: (
+                      <span className="kv__filename" title={job.original_filename}>
+                        {job.original_filename}
+                      </span>
+                    ),
+                  },
+                  {
+                    label: "Resolução",
+                    value:
+                      effectiveResX && effectiveResY
+                        ? `${effectiveResX} × ${effectiveResY}`
+                        : "—",
+                  },
+                  {
+                    label: "Amostras",
+                    value: report ? String(report.samples) : "—",
+                  },
+                  {
+                    label: "Quadros",
+                    value: totalFrames === 1 ? "1 quadro" : `${totalFrames} quadros`,
+                  },
+                ]}
+              />
+            </section>
+          </aside>
         </div>
-        <div className="mx-auto max-w-sm rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="flex justify-between text-xs text-slate-400">
-            <span>Frames de amostra</span>
-            <span className="font-mono text-slate-200">
-              {doneSamples} / {expectedSamples}
-            </span>
-          </div>
-          <div className="mt-2 h-2 overflow-hidden rounded-full bg-slate-800">
-            <div
-              className="h-full rounded-full bg-orange-500 transition-all duration-300"
-              style={{
-                width: `${Math.max(12, Math.round((doneSamples / expectedSamples) * 100))}%`,
-              }}
-            />
-          </div>
-        </div>
-      </div>
+      </>
     );
   }
 
+  const kvItems = [
+    {
+      label: "Tempo por quadro",
+      value: formatSecondsPt(job.pure_render_sec_per_frame),
+    },
+    {
+      label: "Quadros já prontos",
+      value: isStill ? "Prévia em 25%" : `${renderedSampleFrames.length} de ${totalFrames}`,
+    },
+    {
+      label: "Quadros restantes",
+      value: String(remainingFrames),
+    },
+    {
+      label: "Tempo máximo contratado",
+      value: formatDurationSec(job.max_budget_sec),
+    },
+  ];
+
   return (
-    <div className="space-y-6">
-      <div>
-        <h2 className="text-lg font-semibold text-slate-100">
-          Prévias com marca d&apos;água e orçamento transparente
-        </h2>
-        <p className="mt-1 text-sm text-slate-400">
-          Confira iluminação, materiais e enquadramento antes de pagar. Clique em uma prévia para
-          ampliar.
-        </p>
+    <>
+      <div className="pagehead">
+        <p className="eyebrow">Etapa 3 de 5</p>
+        <h1 className="h1">Prévias e orçamento</h1>
+        <p className="lead">{sceneSummaryLine}</p>
       </div>
 
-      {/* Watermarked previews gallery */}
-      {previewImages.length > 0 ? (
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-          {previewImages.map((frame) => (
-            <button
-              key={frame.frame_number}
+      <Stepper currentStep={3} />
+
+      <div className="layout">
+        <main className="layout__main">
+          <Panel>
+            <div>
+              <h2 className="h2">Prévias da cena</h2>
+              <p className="caption">
+                Clique em qualquer quadro para ampliar e conferir luz, câmera e materiais.
+              </p>
+            </div>
+
+            {previewImages.length > 0 && (
+              <div
+                className={
+                  previewImages.length === 1 ? "previews previews--single" : "previews"
+                }
+              >
+                {previewImages.map((frame) => (
+                  <button
+                    key={frame.frame_number}
+                    type="button"
+                    className="preview"
+                    onClick={() => setZoomFrame(frame)}
+                  >
+                    <figure style={{ margin: 0 }}>
+                      <div className="preview__frame">
+                        <img
+                          src={frame.watermarked_url!}
+                          alt={`Prévia do quadro ${frame.frame_number}`}
+                        />
+                      </div>
+                      <figcaption>
+                        <b>Quadro {frame.frame_number}</b>
+                        {frame.pure_render_sec != null && (
+                          <span>{formatSecondsPt(frame.pure_render_sec)}</span>
+                        )}
+                      </figcaption>
+                    </figure>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {!isStill && renderedSampleFrames.length > 0 && (
+              <Message variant="success">
+                {renderedSampleFrames.length}{" "}
+                {renderedSampleFrames.length === 1
+                  ? "quadro limpo da prévia já está salvo e não será cobrado de novo."
+                  : "quadros limpos da prévia já estão salvos e não serão cobrados de novo."}
+              </Message>
+            )}
+
+            {actionError && <Message variant="danger">{actionError}</Message>}
+          </Panel>
+        </main>
+
+        <aside className="aside">
+          <section className="quote" aria-label="Resumo do orçamento">
+            <p className="label">VALOR FECHADO</p>
+            <p className="price">{formatBrlFromCents(job.quoted_price_cents)}</p>
+            <p className="quote__note">Você nunca paga além do valor fechado.</p>
+
+            <KeyValueList items={kvItems} />
+
+            <Button
               type="button"
-              onClick={() => setZoomFrame(frame)}
-              className="group overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 text-left transition hover:border-orange-500/60"
+              variant="primary"
+              loading={isCreatingPix}
+              onClick={onGeneratePix}
             >
-              <div className="relative aspect-video w-full overflow-hidden bg-slate-950">
-                <img
-                  src={frame.watermarked_url!}
-                  alt={`Prévia do frame ${frame.frame_number}`}
-                  className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
-                />
-                <div className="absolute right-2 top-2 rounded-lg bg-slate-950/80 px-2 py-1 text-[11px] font-medium text-slate-200 opacity-0 backdrop-blur transition group-hover:opacity-100">
-                  <Eye className="inline h-3.5 w-3.5" /> Ampliar
-                </div>
-              </div>
-              <div className="flex items-center justify-between px-3.5 py-2.5 text-xs">
-                <span className="font-mono font-semibold text-slate-200">
-                  Frame #{frame.frame_number}
-                </span>
-                <span className="font-mono text-slate-400">
-                  {frame.pure_render_sec != null
-                    ? `${frame.pure_render_sec.toFixed(2)}s Cycles`
-                    : "Medido"}
-                </span>
-              </div>
-            </button>
-          ))}
-        </div>
-      ) : (
-        <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 text-sm text-slate-400">
-          As imagens de prévia foram processadas com sucesso.
-        </div>
-      )}
+              Aprovar e pagar com Pix
+            </Button>
 
-      {/* Transparent budget breakdown */}
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5">
-        <div className="flex flex-col gap-4 border-b border-slate-800 pb-5 sm:flex-row sm:items-end sm:justify-between">
-          <div>
-            <span className="text-xs font-medium uppercase tracking-wider text-orange-400">
-              Valor fechado via Pix
-            </span>
-            <p className="mt-1 font-mono text-3xl font-bold text-white">
-              {formatBrlFromCents(job.quoted_price_cents)}
+            <p className="caption">
+              Liberação automática após o Pix. Arquivos disponíveis por 24 h.
             </p>
-          </div>
-          <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-300">
-            <Shield className="h-4 w-4 shrink-0" />
-            <span>
-              <strong>Overdraft = 0:</strong> você nunca paga além do orçamento fechado.
-            </span>
-          </div>
-        </div>
-
-        <dl className="mt-4 grid grid-cols-1 gap-3 text-sm sm:grid-cols-2">
-          <div className="flex items-center justify-between rounded-xl bg-slate-950/60 px-4 py-3">
-            <dt className="flex items-center gap-2 text-slate-400">
-              <Clock className="h-4 w-4 text-orange-400" />
-              Tempo puro Cycles / frame
-            </dt>
-            <dd className="font-mono font-semibold text-slate-100">
-              {formatDurationSec(job.pure_render_sec_per_frame)}
-            </dd>
-          </div>
-
-          <div className="flex items-center justify-between rounded-xl bg-slate-950/60 px-4 py-3">
-            <dt className="flex items-center gap-2 text-slate-400">
-              <Recycle className="h-4 w-4 text-emerald-400" />
-              {isStill ? "Prévia em escala reduzida" : "Frames já reaproveitados"}
-            </dt>
-            <dd className="font-mono font-semibold text-slate-100">
-              {isStill
-                ? "25% → 100% final"
-                : `${renderedSampleFrames.length} de ${totalFrames}`}
-            </dd>
-          </div>
-
-          <div className="flex items-center justify-between rounded-xl bg-slate-950/60 px-4 py-3">
-            <dt className="text-slate-400">Frames restantes a renderizar</dt>
-            <dd className="font-mono font-semibold text-slate-100">{remainingFrames}</dd>
-          </div>
-
-          <div className="flex items-center justify-between rounded-xl bg-slate-950/60 px-4 py-3">
-            <dt className="text-slate-400">Teto rígido de GPU contratado</dt>
-            <dd className="font-mono font-semibold text-slate-100">
-              {formatDurationSec(job.max_budget_sec)}
-            </dd>
-          </div>
-        </dl>
-
-        {!isStill && renderedSampleFrames.length > 0 && (
-          <p className="mt-4 flex items-center gap-2 text-xs text-emerald-300/90">
-            <CheckCircle2 className="h-4 w-4 shrink-0" />
-            Teste que vira entrega: os {renderedSampleFrames.length} frames limpos da prévia já
-            estão salvos e não serão cobrados nem renderizados novamente.
-          </p>
-        )}
+          </section>
+        </aside>
       </div>
 
-      {actionError && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-950/40 p-4 text-sm text-rose-200">
-          {actionError}
-        </div>
-      )}
-
-      <div className="flex justify-end">
-        <button
-          type="button"
-          disabled={isCreatingPix}
-          onClick={onGeneratePix}
-          className="inline-flex items-center justify-center gap-2 rounded-xl bg-orange-500 px-6 py-3.5 text-sm font-semibold text-slate-950 shadow-lg shadow-orange-500/20 transition hover:bg-orange-400 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {isCreatingPix ? (
-            <>
-              <Loader2 className="h-4 w-4 animate-spin" />
-              Gerando cobrança Pix...
-            </>
-          ) : (
-            <>
-              <QrCode className="h-4 w-4" />
-              Aprovar prévia e gerar Pix ({formatBrlFromCents(job.quoted_price_cents)})
-            </>
-          )}
-        </button>
-      </div>
-
-      {/* Lightbox modal */}
       {zoomFrame && zoomFrame.watermarked_url && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 p-4 backdrop-blur-sm"
-          onClick={() => setZoomFrame(null)}
-        >
+        <div className="overlay" onClick={() => setZoomFrame(null)}>
           <div
-            className="relative max-h-[90vh] max-w-5xl overflow-hidden rounded-2xl border border-slate-700 bg-slate-900"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Prévia do quadro ${zoomFrame.frame_number}`}
+            className="overlay__box"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3 text-sm">
-              <span className="font-mono font-semibold text-slate-200">
-                Prévia — Frame #{zoomFrame.frame_number}
+            <div className="overlay__header">
+              <span>
+                Quadro {zoomFrame.frame_number}
+                {zoomFrame.pure_render_sec != null
+                  ? ` · ${formatSecondsPt(zoomFrame.pure_render_sec)}`
+                  : ""}
               </span>
               <button
                 type="button"
+                aria-label="Fechar prévia ampliada"
+                className="btn btn--secondary"
+                style={{ height: 36, width: 36, padding: 0 }}
                 onClick={() => setZoomFrame(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
               >
-                <X className="h-5 w-5" />
+                <X size={16} strokeWidth={1.5} />
               </button>
             </div>
             <img
               src={zoomFrame.watermarked_url}
-              alt={`Prévia ampliada do frame ${zoomFrame.frame_number}`}
-              className="max-h-[80vh] w-auto object-contain"
+              alt={`Prévia ampliada do quadro ${zoomFrame.frame_number}`}
+              className="overlay__img"
             />
           </div>
         </div>
       )}
-    </div>
+    </>
   );
 }

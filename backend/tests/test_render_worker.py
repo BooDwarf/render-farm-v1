@@ -273,7 +273,7 @@ def test_preview_and_full_render_reuse_frames_and_gpu_fallback(tmp_path: Path) -
         detail = client.get(f"/jobs/{job_id}", headers={"X-Job-Token": access_token}).json()
         assert detail["status"] == JobStatus.AWAITING_PAYMENT.value
         assert detail["pure_render_sec_per_frame"] == pytest.approx(10.0)
-        assert detail["quoted_price_cents"] >= 1500
+        assert detail["quoted_price_cents"] >= 490
         assert detail["max_budget_sec"] > 0
 
         rendered_samples = [

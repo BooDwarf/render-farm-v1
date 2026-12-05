@@ -1,4 +1,4 @@
-import { AlertCircle, FileBox, Loader2, ShieldCheck, UploadCloud } from "lucide-react";
+import { File, Upload } from "lucide-react";
 import { useRef, useState } from "react";
 import {
   ApiError,
@@ -6,26 +6,38 @@ import {
   createJob,
   inspectJob,
   saveJobSession,
+  startPreview,
   uploadToPresignedUrl,
 } from "../api/client";
 import { formatBytes } from "../utils/format";
+import { Button } from "./ui/Button";
+import { Input } from "./ui/Input";
+import { Message } from "./ui/Message";
+import { Panel } from "./ui/Panel";
+import { Progress } from "./ui/Progress";
 
 const MAX_FILE_SIZE_BYTES = 1_073_741_824; // 1 GB
 
-type UploadPhase = "idle" | "creating" | "uploading" | "confirming" | "inspecting";
+type UploadPhase =
+  | "idle"
+  | "creating"
+  | "uploading"
+  | "confirming"
+  | "inspecting"
+  | "starting_preview";
 
 interface UploadZoneProps {
-  onJobReady: (jobId: string, accessToken: string) => void;
+  onJobReady: (jobId: string, accessToken: string, initialError?: string) => void;
 }
 
 export function UploadZone({ onJobReady }: UploadZoneProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [customerEmail, setCustomerEmail] = useState("");
+  const [emailError, setEmailError] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [phase, setPhase] = useState<UploadPhase>("idle");
   const [uploadPercent, setUploadPercent] = useState(0);
-  const [uploadedBytes, setUploadedBytes] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
   const validateAndPickFile = (file: File | null) => {
@@ -39,13 +51,13 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
     if (lower.endsWith(".zip")) {
       setSelectedFile(null);
       setError(
-        "Arquivos .zip não são aceitos. No Blender, empacote as texturas em File > External Data > Pack Resources e envie diretamente o arquivo .blend.",
+        "Arquivos .zip não são aceitos. No Blender, empacote as texturas em File > External Data > Pack Resources e envie apenas o arquivo .blend.",
       );
       return;
     }
     if (!lower.endsWith(".blend")) {
       setSelectedFile(null);
-      setError("Formato inválido. Apenas arquivos .blend do Blender (Cycles) são aceitos.");
+      setError("Formato não aceito. Envie um arquivo .blend salvo no Blender com Cycles.");
       return;
     }
     if (file.size <= 0) {
@@ -55,9 +67,7 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
     }
     if (file.size > MAX_FILE_SIZE_BYTES) {
       setSelectedFile(null);
-      setError(
-        `O arquivo (${formatBytes(file.size)}) excede o limite máximo de 1 GB permitido na v1.0.`,
-      );
+      setError(`O arquivo tem ${formatBytes(file.size)} e ultrapassa o limite de 1 GB.`);
       return;
     }
     setSelectedFile(file);
@@ -66,21 +76,22 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     setError(null);
+    setEmailError(null);
+
+    if (!selectedFile) {
+      setError("Escolha um arquivo .blend para continuar.");
+      return;
+    }
 
     const trimmedEmail = customerEmail.trim().toLowerCase();
     if (!trimmedEmail || !trimmedEmail.includes("@") || !trimmedEmail.split("@")[1]?.includes(".")) {
-      setError("Informe um endereço de e-mail válido para acompanhar seu pedido.");
-      return;
-    }
-    if (!selectedFile) {
-      setError("Selecione um arquivo .blend antes de continuar.");
+      setEmailError("Informe um endereço de e-mail válido.");
       return;
     }
 
     try {
       setPhase("creating");
       setUploadPercent(0);
-      setUploadedBytes(0);
 
       const created = await createJob({
         customerEmail: trimmedEmail,
@@ -95,9 +106,8 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
         created.upload.url,
         selectedFile,
         created.upload.headers,
-        (pct, loaded) => {
+        (pct) => {
           setUploadPercent(pct);
-          setUploadedBytes(loaded);
         },
       );
 
@@ -105,7 +115,29 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
       await confirmUpload(created.job_id, created.access_token);
 
       setPhase("inspecting");
-      await inspectJob(created.job_id, created.access_token);
+      const inspected = await inspectJob(created.job_id, created.access_token);
+
+      const report = inspected.inspection;
+      const hasWarnings =
+        (report.warnings?.length ?? 0) > 0 ||
+        (report.unbaked_physics_warnings?.length ?? 0) > 0 ||
+        report.output_format_overridden === true;
+      const isCleanInspection =
+        inspected.accepted && inspected.status === "INSPECTED" && !hasWarnings;
+
+      if (isCleanInspection) {
+        setPhase("starting_preview");
+        try {
+          await startPreview(created.job_id, created.access_token);
+        } catch (previewErr) {
+          const previewMsg =
+            previewErr instanceof Error
+              ? previewErr.message
+              : "Não foi possível iniciar a prévia automaticamente.";
+          onJobReady(created.job_id, created.access_token, previewMsg);
+          return;
+        }
+      }
 
       onJobReady(created.job_id, created.access_token);
     } catch (err) {
@@ -115,7 +147,7 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
       } else if (err instanceof Error) {
         setError(err.message);
       } else {
-        setError("Ocorreu um erro inesperado ao enviar o arquivo.");
+        setError("Não foi possível concluir o envio. Tente novamente.");
       }
     }
   };
@@ -124,157 +156,118 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
 
   const phaseLabel: Record<UploadPhase, string> = {
     idle: "",
-    creating: "Preparando link seguro de upload...",
-    uploading: `Enviando .blend diretamente ao storage (${uploadPercent}%)...`,
-    confirming: "Validando integridade e assinatura do arquivo .blend...",
-    inspecting: "Inspecionando cena no Blender headless (Cycles, texturas e frames)...",
+    creating: "Preparando envio",
+    uploading: "Enviando arquivo .blend",
+    confirming: "Verificando integridade do arquivo",
+    inspecting: "Analisando cena no Blender",
+    starting_preview: "Cena aprovada. Gerando prévias e calculando orçamento",
   };
 
+  const progressPercent =
+    phase === "creating"
+      ? 10
+      : phase === "uploading"
+        ? Math.max(12, Math.round(uploadPercent * 0.7))
+        : phase === "confirming"
+          ? 78
+          : phase === "inspecting"
+            ? 88
+            : 96;
+
   return (
-    <form onSubmit={handleSubmit} className="space-y-6">
-      <div>
-        <label
-          htmlFor="customer-email"
-          className="mb-2 block text-sm font-medium text-slate-200"
-        >
-          Seu e-mail para identificação e link de acompanhamento
-        </label>
-        <input
+    <form onSubmit={handleSubmit} noValidate>
+      <Panel>
+        <div className="space-y-3">
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              if (!isBusy) setIsDragging(true);
+            }}
+            onDragLeave={() => setIsDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setIsDragging(false);
+              if (isBusy) return;
+              validateAndPickFile(e.dataTransfer.files?.[0] ?? null);
+            }}
+            onClick={() => !isBusy && inputRef.current?.click()}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if ((e.key === "Enter" || e.key === " ") && !isBusy) {
+                e.preventDefault();
+                inputRef.current?.click();
+              }
+            }}
+            className={`dropzone ${isDragging ? "dropzone--over" : ""}`}
+            style={isBusy ? { pointerEvents: "none", opacity: 0.65 } : undefined}
+          >
+            <input
+              ref={inputRef}
+              type="file"
+              accept=".blend"
+              className="hidden"
+              onChange={(e) => validateAndPickFile(e.target.files?.[0] ?? null)}
+            />
+
+            {selectedFile ? (
+              <>
+                <File
+                  size={24}
+                  strokeWidth={1.5}
+                  style={{ color: "var(--accent)", flexShrink: 0 }}
+                  aria-hidden="true"
+                />
+                <strong className="mono">{selectedFile.name}</strong>
+                <p className="dropzone__hint">
+                  {formatBytes(selectedFile.size)} · Clique ou arraste outro arquivo para trocar
+                </p>
+              </>
+            ) : (
+              <>
+                <Upload
+                  size={24}
+                  strokeWidth={1.5}
+                  style={{ color: "var(--text-2)", flexShrink: 0 }}
+                  aria-hidden="true"
+                />
+                <strong>Arraste o arquivo .blend aqui ou clique para escolher</strong>
+                <p className="dropzone__hint">
+                  Empacote texturas externas no Blender antes de enviar: File &gt; External Data
+                  &gt; Pack Resources.
+                </p>
+              </>
+            )}
+          </div>
+
+          <p className="caption">Até 1 GB · Apenas Cycles · Arquivos removidos após 24 h</p>
+        </div>
+
+        <Input
           id="customer-email"
           type="email"
           required
           disabled={isBusy}
+          label="Seu e-mail"
           placeholder="voce@estudio.com.br"
           value={customerEmail}
-          onChange={(e) => setCustomerEmail(e.target.value)}
-          className="w-full rounded-xl border border-slate-700 bg-slate-900/90 px-4 py-3 text-sm text-slate-100 placeholder-slate-500 outline-none transition focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 disabled:opacity-60"
+          onChange={(e) => {
+            setCustomerEmail(e.target.value);
+            if (emailError) setEmailError(null);
+          }}
+          error={emailError}
         />
-      </div>
 
-      <div>
-        <span className="mb-2 block text-sm font-medium text-slate-200">
-          Arquivo do projeto Blender (.blend, até 1 GB)
-        </span>
-        <div
-          onDragOver={(e) => {
-            e.preventDefault();
-            if (!isBusy) setIsDragging(true);
-          }}
-          onDragLeave={() => setIsDragging(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setIsDragging(false);
-            if (isBusy) return;
-            const dropped = e.dataTransfer.files?.[0] ?? null;
-            validateAndPickFile(dropped);
-          }}
-          onClick={() => !isBusy && inputRef.current?.click()}
-          role="button"
-          tabIndex={0}
-          onKeyDown={(e) => {
-            if ((e.key === "Enter" || e.key === " ") && !isBusy) {
-              inputRef.current?.click();
-            }
-          }}
-          className={`flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed p-8 text-center transition ${
-            isDragging
-              ? "border-orange-400 bg-orange-500/10"
-              : selectedFile
-                ? "border-emerald-500/60 bg-emerald-500/5"
-                : "border-slate-700 bg-slate-900/50 hover:border-slate-500 hover:bg-slate-900"
-          } ${isBusy ? "pointer-events-none opacity-60" : ""}`}
-        >
-          <input
-            ref={inputRef}
-            type="file"
-            accept=".blend"
-            className="hidden"
-            onChange={(e) => validateAndPickFile(e.target.files?.[0] ?? null)}
-          />
+        {isBusy && <Progress label={phaseLabel[phase]} percent={progressPercent} />}
 
-          {selectedFile ? (
-            <>
-              <FileBox className="mb-3 h-10 w-10 text-emerald-400" />
-              <p className="text-sm font-semibold text-slate-100">{selectedFile.name}</p>
-              <p className="mt-1 font-mono text-xs text-slate-400">
-                {formatBytes(selectedFile.size)} • Clique ou arraste outro .blend para trocar
-              </p>
-            </>
-          ) : (
-            <>
-              <UploadCloud className="mb-3 h-10 w-10 text-orange-400" />
-              <p className="text-sm font-semibold text-slate-100">
-                Arraste seu arquivo <code className="text-orange-400">.blend</code> aqui ou clique para selecionar
-              </p>
-              <p className="mt-1 text-xs text-slate-400">
-                Exclusivo para Blender Cycles • Máximo 1 GB • Empacote texturas via{" "}
-                <span className="text-slate-300">File &gt; External Data &gt; Pack Resources</span>
-              </p>
-            </>
-          )}
+        {error && <Message variant="danger">{error}</Message>}
+
+        <div className="actions">
+          <Button type="submit" variant="primary" loading={isBusy}>
+            Enviar e analisar
+          </Button>
         </div>
-      </div>
-
-      {isBusy && (
-        <div className="rounded-xl border border-slate-800 bg-slate-900/90 p-4">
-          <div className="flex items-center justify-between text-sm">
-            <span className="flex items-center gap-2 font-medium text-orange-300">
-              <Loader2 className="h-4 w-4 animate-spin" />
-              {phaseLabel[phase]}
-            </span>
-            {phase === "uploading" && selectedFile && (
-              <span className="font-mono text-xs text-slate-400">
-                {formatBytes(uploadedBytes)} / {formatBytes(selectedFile.size)}
-              </span>
-            )}
-          </div>
-          <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-800">
-            <div
-              className={`h-full rounded-full bg-gradient-to-r from-orange-500 to-amber-400 transition-all duration-200 ${
-                phase !== "uploading" ? "animate-pulse" : ""
-              }`}
-              style={{
-                width:
-                  phase === "creating"
-                    ? "10%"
-                    : phase === "uploading"
-                      ? `${Math.max(5, uploadPercent)}%`
-                      : phase === "confirming"
-                        ? "88%"
-                        : "96%",
-              }}
-            />
-          </div>
-        </div>
-      )}
-
-      {error && (
-        <div className="flex items-start gap-3 rounded-xl border border-rose-500/40 bg-rose-950/40 p-4 text-sm text-rose-200">
-          <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-rose-400" />
-          <p>{error}</p>
-        </div>
-      )}
-
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <p className="flex items-center gap-2 text-xs text-slate-400">
-          <ShieldCheck className="h-4 w-4 text-emerald-400" />
-          Scripts embutidos bloqueados automaticamente (<code className="text-slate-300">--disable-autoexec</code>).
-        </p>
-        <button
-          type="submit"
-          disabled={isBusy || !selectedFile}
-          className="inline-flex items-center justify-center gap-2 rounded-xl bg-orange-500 px-6 py-3 text-sm font-semibold text-slate-950 shadow-lg shadow-orange-500/20 transition hover:bg-orange-400 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {isBusy ? (
-            <>
-              <Loader2 className="h-4 w-4 animate-spin" />
-              Processando...
-            </>
-          ) : (
-            "Enviar e diagnosticar cena"
-          )}
-        </button>
-      </div>
+      </Panel>
     </form>
   );
 }

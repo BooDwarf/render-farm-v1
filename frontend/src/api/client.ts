@@ -112,7 +112,7 @@ export function uploadToPresignedUrl(
       } else {
         reject(
           new ApiError(
-            `Falha ao enviar o arquivo para o storage (HTTP ${xhr.status}).`,
+            `Não foi possível enviar o arquivo (código ${xhr.status}).`,
             xhr.status,
           ),
         );
@@ -122,7 +122,7 @@ export function uploadToPresignedUrl(
     xhr.onerror = () => {
       reject(
         new ApiError(
-          "Erro de rede durante o envio do arquivo .blend para o storage.",
+          "Falha de conexão durante o envio do arquivo .blend.",
           0,
         ),
       );
