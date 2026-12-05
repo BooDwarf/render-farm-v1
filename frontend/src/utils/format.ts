@@ -3,7 +3,9 @@ export function formatBytes(bytes: number): string {
   const units = ["B", "KB", "MB", "GB"];
   const idx = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
   const value = bytes / 1024 ** idx;
-  return `${value.toFixed(idx === 0 ? 0 : 2)} ${units[idx]}`;
+  const formatted =
+    idx === 0 ? String(Math.round(value)) : value.toFixed(1).replace(".", ",");
+  return `${formatted} ${units[idx]}`;
 }
 
 export function formatBrlFromCents(cents: number | null | undefined): string {
@@ -14,19 +16,24 @@ export function formatBrlFromCents(cents: number | null | undefined): string {
   }).format(cents / 100);
 }
 
+export function formatSecondsPt(seconds: number | null | undefined): string {
+  if (seconds == null || Number.isNaN(seconds)) return "—";
+  return `${seconds.toFixed(1).replace(".", ",")} s`;
+}
+
 export function formatDurationSec(seconds: number | null | undefined): string {
   if (seconds == null || Number.isNaN(seconds)) return "—";
   if (seconds < 60) {
-    return `${seconds.toFixed(1)} s`;
+    return `${seconds.toFixed(1).replace(".", ",")} s`;
   }
   const mins = Math.floor(seconds / 60);
   const remSec = Math.round(seconds % 60);
   if (mins < 60) {
-    return `${mins}m ${remSec.toString().padStart(2, "0")}s`;
+    return remSec > 0 ? `${mins} min ${remSec} s` : `${mins} min`;
   }
   const hours = Math.floor(mins / 60);
   const remMins = mins % 60;
-  return `${hours}h ${remMins.toString().padStart(2, "0")}m`;
+  return remMins > 0 ? `${hours} h ${remMins} min` : `${hours} h`;
 }
 
 export function formatDateTimeBr(isoString: string | null | undefined): string {

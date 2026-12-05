@@ -1,4 +1,4 @@
-"""Lightweight JPEG preview generator with watermark (Pillow only, no app dependencies)."""
+"""Lightweight JPEG preview generator with discreet watermark (Pillow only)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-DEFAULT_WATERMARK_TEXT = "PRÉVIA • RENDER FARM"
+DEFAULT_WATERMARK_TEXT = "PRÉVIA"
 DEFAULT_MAX_WIDTH = 1280
 DEFAULT_JPEG_QUALITY = 82
 
@@ -35,7 +35,7 @@ def create_watermarked_preview(
     max_width: int = DEFAULT_MAX_WIDTH,
     jpeg_quality: int = DEFAULT_JPEG_QUALITY,
 ) -> Path:
-    """Create a resized JPEG copy with semi-transparent tiled diagonal watermark."""
+    """Create a resized JPEG preview with a discreet corner badge and ~18% opacity protection."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
 
     with Image.open(source_path) as img:
@@ -48,46 +48,54 @@ def create_watermarked_preview(
         rgba = rgba.resize((max_width, new_height), Image.Resampling.LANCZOS)
         width, height = rgba.size
 
-    # Build diagonal watermark overlay
     overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    font_size = max(18, int(min(width, height) * 0.055))
-    font = _load_font(font_size)
+    draw = ImageDraw.Draw(overlay)
 
-    tile_w = max(240, int(width * 0.48))
-    tile_h = max(120, int(height * 0.28))
-    stamp = Image.new("RGBA", (tile_w, tile_h), (0, 0, 0, 0))
-    stamp_draw = ImageDraw.Draw(stamp)
+    # 1. Subtle low-opacity diagonal protection line (~18% opacity -> alpha 46)
+    line_alpha = 46
+    draw.line([(0, height), (width, 0)], fill=(255, 255, 255, line_alpha), width=1)
+    draw.line([(0, height - 1), (width - 1, 0)], fill=(0, 0, 0, 26), width=1)
 
-    bbox = stamp_draw.textbbox((0, 0), watermark_text, font=font)
-    text_w = bbox[2] - bbox[0]
-    text_h = bbox[3] - bbox[1]
-    tx = max(0, (tile_w - text_w) // 2)
-    ty = max(0, (tile_h - text_h) // 2)
+    # Subtle centered single-line ghost text (~18% opacity) so lighting & materials stay clear
+    center_font = _load_font(max(16, int(min(width, height) * 0.042)))
+    center_bbox = draw.textbbox((0, 0), watermark_text, font=center_font)
+    cw = center_bbox[2] - center_bbox[0]
+    ch = center_bbox[3] - center_bbox[1]
+    cx = (width - cw) // 2
+    cy = (height - ch) // 2
+    draw.text((cx + 1, cy + 1), watermark_text, font=center_font, fill=(0, 0, 0, 32))
+    draw.text((cx, cy), watermark_text, font=center_font, fill=(255, 255, 255, line_alpha))
 
-    # Subtle dark shadow + translucent white text for visibility on bright and dark scenes
-    stamp_draw.text((tx + 2, ty + 2), watermark_text, font=font, fill=(0, 0, 0, 90))
-    stamp_draw.text((tx, ty), watermark_text, font=font, fill=(255, 255, 255, 115))
-    rotated_stamp = stamp.rotate(28, expand=True, resample=Image.Resampling.BICUBIC)
+    # 2. Small discreet semi-transparent badge in the bottom-right corner
+    badge_font = _load_font(max(12, int(min(width, height) * 0.022)))
+    badge_bbox = draw.textbbox((0, 0), watermark_text, font=badge_font)
+    tw = badge_bbox[2] - badge_bbox[0]
+    th = badge_bbox[3] - badge_bbox[1]
 
-    step_x = max(160, int(rotated_stamp.width * 0.85))
-    step_y = max(120, int(rotated_stamp.height * 0.85))
-    for y in range(-rotated_stamp.height // 2, height + rotated_stamp.height, step_y):
-        for x in range(-rotated_stamp.width // 2, width + rotated_stamp.width, step_x):
-            overlay.alpha_composite(rotated_stamp, dest=(x, y))
+    pad_x = max(10, int(th * 0.75))
+    pad_y = max(5, int(th * 0.42))
+    margin = max(12, int(min(width, height) * 0.025))
 
-    # Bottom translucent strip
-    banner_h = max(28, int(height * 0.06))
-    banner_draw = ImageDraw.Draw(overlay)
-    banner_draw.rectangle(
-        [(0, height - banner_h), (width, height)],
-        fill=(0, 0, 0, 120),
+    box_w = tw + pad_x * 2
+    box_h = th + pad_y * 2
+    x1 = width - margin
+    y1 = height - margin
+    x0 = max(0, x1 - box_w)
+    y0 = max(0, y1 - box_h)
+
+    draw.rounded_rectangle(
+        [(x0, y0), (x1, y1)],
+        radius=4,
+        fill=(13, 19, 33, 150),
+        outline=(255, 255, 255, 55),
+        width=1,
     )
-    banner_font = _load_font(max(13, int(banner_h * 0.52)))
-    banner_text = f"{watermark_text} • Imagem protegida para aprovação"
-    b_box = banner_draw.textbbox((0, 0), banner_text, font=banner_font)
-    bx = max(8, (width - (b_box[2] - b_box[0])) // 2)
-    by = height - banner_h + max(2, (banner_h - (b_box[3] - b_box[1])) // 2)
-    banner_draw.text((bx, by), banner_text, font=banner_font, fill=(255, 255, 255, 210))
+    draw.text(
+        (x0 + pad_x - badge_bbox[0], y0 + pad_y - badge_bbox[1]),
+        watermark_text,
+        font=badge_font,
+        fill=(241, 245, 249, 210),
+    )
 
     composited = Image.alpha_composite(rgba, overlay).convert("RGB")
     composited.save(dest_path, format="JPEG", quality=jpeg_quality, optimize=True)

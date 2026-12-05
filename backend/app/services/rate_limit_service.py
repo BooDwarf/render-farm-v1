@@ -22,9 +22,12 @@ class PreviewRateLimitService:
         now: datetime | None = None,
     ) -> int:
         """Raise RateLimitExceededError if quota is reached; otherwise return remaining count."""
+        max_previews = self.settings.preview_rate_limit_max
+        if not self.settings.is_rate_limit_active:
+            return max_previews
+
         current_time = now or datetime.now(UTC)
         window_hours = self.settings.preview_rate_limit_window_hours
-        max_previews = self.settings.preview_rate_limit_max
         since = current_time - timedelta(hours=window_hours)
 
         recent_count = await self.jobs.count_recent_previews(

@@ -1,88 +1,105 @@
-import { ArrowRight, Cpu, Eye, QrCode, ShieldCheck } from "lucide-react";
+import { Check, ChevronDown } from "lucide-react";
 import { useNavigate } from "react-router-dom";
-import { loadLastJobSession } from "../api/client";
-import { StepIndicator } from "../components/StepIndicator";
+import { PageShell } from "../components/ui/PageShell";
+import { Stepper } from "../components/ui/Stepper";
 import { UploadZone } from "../components/UploadZone";
+
+const HOW_IT_WORKS_STEPS = [
+  {
+    title: "Envie o arquivo",
+    detail: "Suba o .blend com texturas empacotadas para análise automática.",
+  },
+  {
+    title: "Veja as prévias e o preço fechado",
+    detail: "Renderizamos amostras e calculamos o valor exato antes de você pagar.",
+  },
+  {
+    title: "Pague com Pix",
+    detail: "Confirmação em segundos e garantia de que o valor não muda.",
+  },
+  {
+    title: "Baixe os quadros",
+    detail: "Receba tudo em .zip; os quadros da prévia já contam na entrega.",
+  },
+];
+
+const GUARANTEES = [
+  "Preço fechado antes de começar, sem cobrança adicional depois.",
+  "Arquivos enviados e quadros finais apagados automaticamente em 24 h.",
+  "Pagamento via Pix com liberação automática.",
+];
 
 export function HomePage() {
   const navigate = useNavigate();
-  const lastJob = loadLastJobSession();
 
   return (
-    <div className="space-y-8">
-      {/* Hero */}
-      <section className="space-y-3 text-center">
-        <span className="inline-flex items-center gap-2 rounded-full border border-orange-500/30 bg-orange-500/10 px-3.5 py-1 text-xs font-semibold text-orange-300">
-          <Cpu className="h-3.5 w-3.5" />
-          Exclusivo para Blender Cycles • Pagamento via Pix
-        </span>
-        <h1 className="text-3xl font-bold tracking-tight text-white sm:text-4xl">
-          Renderize suas cenas <span className="text-orange-400">Cycles</span> sem surpresas
-        </h1>
-        <p className="mx-auto max-w-2xl text-sm text-slate-400 sm:text-base">
-          Diagnóstico automático antes de gastar GPU, prévia visual com reaproveitamento dos frames
-          na entrega final e orçamento transparente em Reais com teto rígido.
+    <PageShell>
+      <div className="pagehead">
+        <p className="eyebrow">Etapa 1 de 5</p>
+        <h1 className="h1">Envie seu arquivo .blend</h1>
+        <p className="lead">
+          Veja o preço fechado antes de pagar. Você só paga o que aprovar.
         </p>
-      </section>
-
-      {lastJob && (
-        <div className="flex flex-col items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/60 px-5 py-3.5 text-sm sm:flex-row">
-          <span className="text-slate-300">
-            Você tem um pedido recente salvo nesta sessão (<code className="text-orange-300">{lastJob.jobId.slice(0, 8)}...</code>).
-          </span>
-          <button
-            type="button"
-            onClick={() =>
-              navigate(`/jobs/${lastJob.jobId}?token=${encodeURIComponent(lastJob.token)}`)
-            }
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-orange-400 hover:text-orange-300"
-          >
-            Retomar acompanhamento
-            <ArrowRight className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
-
-      {/* Main Card */}
-      <div className="rounded-3xl border border-slate-800 bg-slate-900/60 p-6 shadow-2xl shadow-black/40 sm:p-8">
-        <div className="mb-8 border-b border-slate-800 pb-6">
-          <StepIndicator currentStep={1} />
-        </div>
-
-        <UploadZone
-          onJobReady={(jobId, accessToken) => {
-            navigate(`/jobs/${jobId}?token=${encodeURIComponent(accessToken)}`);
-          }}
-        />
       </div>
 
-      {/* Key guarantees (strictly v1.0 scope) */}
-      <section className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-        <div className="rounded-2xl border border-slate-800/80 bg-slate-900/40 p-5">
-          <Eye className="h-5 w-5 text-orange-400" />
-          <h3 className="mt-3 text-sm font-semibold text-slate-100">Teste que vira entrega</h3>
-          <p className="mt-1 text-xs leading-relaxed text-slate-400">
-            Em animações, os frames de amostra da prévia já ficam prontos em resolução cheia e são
-            reaproveitados no pacote final.
-          </p>
-        </div>
-        <div className="rounded-2xl border border-slate-800/80 bg-slate-900/40 p-5">
-          <QrCode className="h-5 w-5 text-emerald-400" />
-          <h3 className="mt-3 text-sm font-semibold text-slate-100">Orçamento fechado em Pix</h3>
-          <p className="mt-1 text-xs leading-relaxed text-slate-400">
-            Calculado apenas sobre o tempo puro de render do Cycles, descontando abertura do
-            arquivo e construção de BVH.
-          </p>
-        </div>
-        <div className="rounded-2xl border border-slate-800/80 bg-slate-900/40 p-5">
-          <ShieldCheck className="h-5 w-5 text-sky-400" />
-          <h3 className="mt-3 text-sm font-semibold text-slate-100">Execução isolada e segura</h3>
-          <p className="mt-1 text-xs leading-relaxed text-slate-400">
-            Upload direto via URL pré-assinada, scripts embutidos desativados e exclusão automática
-            dos arquivos após 24 horas.
-          </p>
-        </div>
-      </section>
-    </div>
+      <Stepper currentStep={1} />
+
+      <div className="layout">
+        <main className="layout__main">
+          <UploadZone
+            onJobReady={(jobId, accessToken, initialError) => {
+              navigate(`/jobs/${jobId}?token=${encodeURIComponent(accessToken)}`, {
+                state: initialError ? { initialError } : undefined,
+              });
+            }}
+          />
+        </main>
+
+        <aside className="aside" id="como-funciona">
+          <section className="sidecard howto-desktop" aria-label="Como funciona">
+            <h2 className="h2">Como funciona</h2>
+            <ol className="howto">
+              {HOW_IT_WORKS_STEPS.map((step) => (
+                <li key={step.title}>
+                  <div>
+                    <strong>{step.title}</strong>
+                    {step.detail}
+                  </div>
+                </li>
+              ))}
+            </ol>
+          </section>
+
+          <details className="sidecard howto-mobile">
+            <summary>
+              <span>Como funciona</span>
+              <ChevronDown size={18} strokeWidth={1.5} aria-hidden="true" />
+            </summary>
+            <ol className="howto">
+              {HOW_IT_WORKS_STEPS.map((step) => (
+                <li key={step.title}>
+                  <div>
+                    <strong>{step.title}</strong>
+                    {step.detail}
+                  </div>
+                </li>
+              ))}
+            </ol>
+          </details>
+
+          <section className="sidecard" aria-label="Garantias">
+            <h2 className="h2">Garantias</h2>
+            <ul className="checks">
+              {GUARANTEES.map((item) => (
+                <li key={item}>
+                  <Check size={16} strokeWidth={1.75} aria-hidden="true" />
+                  <span>{item}</span>
+                </li>
+              ))}
+            </ul>
+          </section>
+        </aside>
+      </div>
+    </PageShell>
   );
 }

@@ -76,13 +76,16 @@ def calculate_price_quote(
     estimated_gpu_hours = estimated_total_gpu_sec / 3600.0
     gpu_cost_brl = estimated_gpu_hours * settings.provider_hourly_usd * settings.usd_to_brl_rate
 
-    raw_price_brl = (
-        gpu_cost_brl
-        * settings.pricing_safety_margin
-        * settings.pricing_commercial_margin
-    )
+    if settings.gpu_rate_per_second_brl is not None and settings.gpu_rate_per_second_brl > 0:
+        raw_price_brl = estimated_total_gpu_sec * settings.gpu_rate_per_second_brl
+    else:
+        raw_price_brl = (
+            gpu_cost_brl
+            * settings.pricing_safety_margin
+            * settings.pricing_commercial_margin
+        )
     computed_cents = math.ceil(raw_price_brl * 100.0)
-    quoted_price_cents = max(settings.pricing_min_job_cents, computed_cents)
+    quoted_price_cents = max(settings.effective_min_job_cents, computed_cents)
 
     max_budget_sec = round(estimated_total_gpu_sec * settings.budget_cap_multiplier, 2)
 

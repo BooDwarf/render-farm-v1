@@ -67,13 +67,16 @@ class Settings(BaseSettings):
     provider_hourly_usd: float = 0.80
     usd_to_brl_rate: float = 5.80
     pricing_safety_margin: float = 1.20
-    pricing_commercial_margin: float = 1.50
-    pricing_min_job_cents: int = 1500
+    pricing_commercial_margin: float = 2.5862
+    gpu_rate_per_second_brl: float | None = None
+    min_price_brl: float = 4.90
+    pricing_min_job_cents: int | None = None
     fixed_overhead_sec: float = 25.0
     budget_cap_multiplier: float = 1.35
 
     # Rate Limiting & Retention
-    preview_rate_limit_max: int = 2
+    rate_limit_enabled: bool | None = None
+    preview_rate_limit_max: int = 5
     preview_rate_limit_window_hours: int = 24
     job_expiration_hours: int = 24
 
@@ -112,6 +115,18 @@ class Settings(BaseSettings):
                 )
             )
         return url
+
+    @property
+    def effective_min_job_cents(self) -> int:
+        if self.pricing_min_job_cents is not None:
+            return int(self.pricing_min_job_cents)
+        return max(100, round(self.min_price_brl * 100))
+
+    @property
+    def is_rate_limit_active(self) -> bool:
+        if self.rate_limit_enabled is not None:
+            return self.rate_limit_enabled
+        return self.app_env != "development"
 
     @property
     def cors_origins_list(self) -> list[str]:

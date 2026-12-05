@@ -1,34 +1,34 @@
-import {
-  AlertOctagon,
-  Archive,
-  CheckCircle2,
-  Clock,
-  Download,
-  Loader2,
-  PauseCircle,
-  Recycle,
-  XCircle,
-} from "lucide-react";
+import { Check, Download, Link2 } from "lucide-react";
+import { useState } from "react";
 import type { JobDetail } from "../api/types";
-import { formatDateTimeBr } from "../utils/format";
+import { formatBrlFromCents, formatDateTimeBr, formatSecondsPt } from "../utils/format";
+import { Button, LinkButton } from "./ui/Button";
+import { KeyValueList } from "./ui/KeyValueList";
+import { Message } from "./ui/Message";
+import { Panel } from "./ui/Panel";
+import { Progress } from "./ui/Progress";
+import { Stepper } from "./ui/Stepper";
 
 interface JobStatusProps {
   job: JobDetail;
+  shareUrl: string | null;
   onStartNewUpload: () => void;
 }
 
-const STATUS_LABEL_PT: Record<string, string> = {
-  PAID: "Pagamento confirmado — preparando fila",
-  QUEUED: "Na fila de GPU — iniciando worker",
-  RENDERING: "Renderizando frames no Cycles...",
-  PACKAGING: "Empacotando frames limpos em .zip...",
-  DONE: "Renderização concluída!",
-  PAUSED_BUDGET_CAP: "Interrompido no teto de orçamento (Overdraft = 0)",
-  FAILED: "Falha no processamento",
-  EXPIRED: "Arquivos expirados após 24 horas",
+const HEADLINE_BY_STATUS: Record<string, string> = {
+  PAID: "Na fila",
+  QUEUED: "Na fila",
+  RENDERING: "Renderizando seus quadros",
+  PACKAGING: "Preparando seus arquivos",
+  DONE: "Concluído",
+  PAUSED_BUDGET_CAP: "Tempo contratado atingido",
+  FAILED: "Não foi possível concluir",
+  EXPIRED: "Arquivos removidos",
 };
 
-export function JobStatusView({ job, onStartNewUpload }: JobStatusProps) {
+export function JobStatusView({ job, shareUrl, onStartNewUpload }: JobStatusProps) {
+  const [linkCopied, setLinkCopied] = useState(false);
+
   const totalFrames = job.frames.length || job.inspection?.total_frames || 0;
   const renderedFrames = job.frames.filter((f) => f.status === "RENDERED").length;
   const progressPct =
@@ -38,167 +38,241 @@ export function JobStatusView({ job, onStartNewUpload }: JobStatusProps) {
         ? Math.round((renderedFrames / totalFrames) * 100)
         : 0;
 
-  const isActive = ["PAID", "QUEUED", "RENDERING", "PACKAGING"].includes(job.status);
   const isDone = job.status === "DONE";
   const isPausedCap = job.status === "PAUSED_BUDGET_CAP";
   const isFailed = job.status === "FAILED";
   const isExpired = job.status === "EXPIRED";
+  const isActive = ["PAID", "QUEUED", "RENDERING", "PACKAGING"].includes(job.status);
+
+  const shortJobId = job.id.slice(0, 8);
+  const paidCents = job.latest_payment?.amount_cents ?? job.quoted_price_cents;
+
+  const handleCopyLink = async () => {
+    if (!shareUrl) return;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setLinkCopied(true);
+      setTimeout(() => setLinkCopied(false), 2500);
+    } catch {
+      // Clipboard blocked
+    }
+  };
+
+  const orderSummaryItems = [
+    {
+      label: "Arquivo",
+      value: (
+        <span className="kv__filename" title={job.original_filename}>
+          {job.original_filename}
+        </span>
+      ),
+    },
+    {
+      label: "Pedido",
+      value: <span className="mono">{shortJobId}</span>,
+    },
+    {
+      label: "Quadros",
+      value: totalFrames > 0 ? `${renderedFrames} de ${totalFrames}` : "—",
+    },
+    {
+      label: "Valor pago",
+      value: formatBrlFromCents(paidCents),
+    },
+  ];
+
+  const doneSummaryItems = [
+    {
+      label: "Arquivo",
+      value: (
+        <span className="kv__filename" title={job.original_filename}>
+          {job.original_filename}
+        </span>
+      ),
+    },
+    {
+      label: "Pedido",
+      value: <span className="mono">{shortJobId}</span>,
+    },
+    {
+      label: "Valor pago",
+      value: formatBrlFromCents(paidCents),
+    },
+  ];
 
   return (
-    <div className="space-y-6">
-      {/* Main status banner */}
-      <div
-        className={`flex items-start gap-4 rounded-2xl border p-5 ${
-          isDone
-            ? "border-emerald-500/40 bg-emerald-950/25"
-            : isPausedCap
-              ? "border-amber-500/40 bg-amber-950/25"
-              : isFailed || isExpired
-                ? "border-rose-500/40 bg-rose-950/30"
-                : "border-orange-500/30 bg-orange-950/20"
-        }`}
-      >
-        <div className="mt-0.5 shrink-0">
-          {isDone && <CheckCircle2 className="h-7 w-7 text-emerald-400" />}
-          {isPausedCap && <PauseCircle className="h-7 w-7 text-amber-400" />}
-          {isFailed && <XCircle className="h-7 w-7 text-rose-400" />}
-          {isExpired && <AlertOctagon className="h-7 w-7 text-rose-400" />}
-          {isActive &&
-            (job.status === "PACKAGING" ? (
-              <Archive className="h-7 w-7 animate-pulse text-orange-400" />
-            ) : (
-              <Loader2 className="h-7 w-7 animate-spin text-orange-400" />
-            ))}
-        </div>
-
-        <div className="space-y-1">
-          <h2 className="text-lg font-semibold text-slate-100">
-            {STATUS_LABEL_PT[job.status] || job.status}
-          </h2>
-          {isDone && (
-            <p className="text-sm text-slate-300">
-              Todos os {totalFrames} frames limpos estão prontos para download no pacote{" "}
-              <code className="text-emerald-300">.zip</code>.
-            </p>
-          )}
-          {isActive && (
-            <p className="text-sm text-slate-300">
-              Acompanhamento em tempo real (atualização automática). Você pode recarregar a página
-              ou salvar o link atual sem perder o progresso.
-            </p>
-          )}
-          {isPausedCap && (
-            <p className="text-sm text-amber-100/90">
-              {job.error_message ||
-                "O teto rígido de tempo contratado foi atingido (overdraft = 0). O worker foi interrompido com segurança e todos os frames já concluídos foram preservados."}
-            </p>
-          )}
-          {isFailed && (
-            <p className="text-sm text-rose-200">
-              {job.error_message || "Ocorreu um erro durante a renderização deste job."}
-            </p>
-          )}
-          {isExpired && (
-            <p className="text-sm text-rose-200">
-              Por segurança e privacidade, os arquivos deste pedido foram removidos automaticamente
-              após 24 horas.
-            </p>
-          )}
-        </div>
+    <>
+      <div className="pagehead">
+        <p className="eyebrow">Etapa 5 de 5</p>
+        <h1 className="h1">{HEADLINE_BY_STATUS[job.status] || "Acompanhamento"}</h1>
+        <p className="lead">
+          <span className="mono">{job.original_filename}</span>
+        </p>
       </div>
 
-      {/* Progress bar */}
-      {totalFrames > 0 && !isExpired && (
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
-          <div className="flex items-center justify-between text-sm">
-            <span className="font-medium text-slate-200">Progresso frame a frame</span>
-            <span className="font-mono text-slate-300">
-              {renderedFrames} / {totalFrames} frames ({progressPct}%)
-            </span>
-          </div>
-          <div className="mt-3 h-2.5 overflow-hidden rounded-full bg-slate-800">
-            <div
-              className={`h-full rounded-full transition-all duration-300 ${
-                isDone
-                  ? "bg-emerald-500"
-                  : isPausedCap
-                    ? "bg-amber-500"
-                    : "bg-gradient-to-r from-orange-500 to-amber-400"
-              }`}
-              style={{ width: `${Math.max(isActive ? 4 : 0, progressPct)}%` }}
-            />
-          </div>
+      <Stepper currentStep={5} />
 
-          {/* Frame status pills */}
-          <div className="mt-4 flex flex-wrap gap-1.5">
-            {job.frames.map((frame) => {
-              const isRendered = frame.status === "RENDERED";
-              const isFrameFailed = frame.status === "FAILED";
-              return (
-                <div
-                  key={frame.frame_number}
-                  title={
-                    frame.is_sample && isRendered
-                      ? `Frame #${frame.frame_number} — Prévia reaproveitada`
-                      : `Frame #${frame.frame_number} — ${frame.status}`
-                  }
-                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-mono text-[11px] ${
-                    isRendered
-                      ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                      : isFrameFailed
-                        ? "border-rose-500/40 bg-rose-500/15 text-rose-300"
-                        : "border-slate-700 bg-slate-950 text-slate-500"
-                  }`}
+      <div className="layout">
+        <main className="layout__main">
+          <Panel>
+            {/* Single allowed exclamation mark in the entire app */}
+            {isDone && <Message variant="success">Renderização concluída!</Message>}
+
+            {isPausedCap && (
+              <Message variant="info">
+                O tempo máximo contratado foi atingido. Os quadros já finalizados foram preservados
+                e não há cobrança adicional.
+              </Message>
+            )}
+
+            {isFailed && (
+              <Message variant="danger">
+                {job.error_message || "Não foi possível concluir a renderização deste arquivo."}
+              </Message>
+            )}
+
+            {isExpired && (
+              <p style={{ margin: 0, color: "var(--text-2)" }}>
+                Os arquivos deste pedido foram excluídos automaticamente após o prazo de 24 horas.
+              </p>
+            )}
+
+            {totalFrames > 0 && !isExpired && (
+              <Progress
+                label={`${renderedFrames} de ${totalFrames} ${totalFrames === 1 ? "quadro" : "quadros"}`}
+                percent={progressPct}
+                done={isDone}
+              />
+            )}
+
+            {job.frames.length > 0 && !isExpired && (
+              <div className="overflow-x-auto">
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>Quadro</th>
+                      <th>Situação</th>
+                      <th>Observação</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {job.frames.map((frame) => {
+                      const isRendered = frame.status === "RENDERED";
+                      const isFrameFailed = frame.status === "FAILED";
+                      const note =
+                        frame.is_sample && isRendered
+                          ? "Já pronto da prévia"
+                          : frame.pure_render_sec != null
+                            ? formatSecondsPt(frame.pure_render_sec)
+                            : "—";
+
+                      return (
+                        <tr key={frame.frame_number}>
+                          <td>Quadro {frame.frame_number}</td>
+                          <td style={{ color: "var(--text-2)" }}>
+                            {isRendered ? (
+                              <span className="inline-flex items-center gap-1.5">
+                                <Check
+                                  size={16}
+                                  strokeWidth={1.75}
+                                  style={{ color: "var(--success)" }}
+                                />
+                                Pronto
+                              </span>
+                            ) : isFrameFailed ? (
+                              <span style={{ color: "var(--danger)" }}>Erro</span>
+                            ) : (
+                              "Pendente"
+                            )}
+                          </td>
+                          <td style={{ color: "var(--text-3)" }}>{note}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            <hr className="divider" />
+
+            <div className="space-y-3">
+              {isActive && (
+                <Message variant="info">
+                  Você pode fechar esta página; o link do pedido continua funcionando.
+                </Message>
+              )}
+
+              <div className="flex flex-wrap items-center gap-4">
+                {isDone && shareUrl && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    style={{ paddingLeft: 0 }}
+                    onClick={handleCopyLink}
+                  >
+                    <Link2 size={16} strokeWidth={1.5} />
+                    {linkCopied ? "Link copiado" : "Copiar link do pedido"}
+                  </Button>
+                )}
+
+                {(isDone || isPausedCap || isFailed || isExpired) && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    style={{ paddingLeft: 0 }}
+                    onClick={onStartNewUpload}
+                  >
+                    Iniciar novo render
+                  </Button>
+                )}
+              </div>
+            </div>
+          </Panel>
+        </main>
+
+        <aside className="aside">
+          {isDone ? (
+            <section className="quote" aria-label="Download dos quadros">
+              <p className="label">ARQUIVOS PRONTOS</p>
+              <p className="price">
+                {totalFrames} {totalFrames === 1 ? "quadro" : "quadros"}
+              </p>
+              <p className="quote__note">
+                Disponível até {formatDateTimeBr(job.expires_at)}. Os arquivos são removidos
+                automaticamente após 24 h.
+              </p>
+
+              <KeyValueList items={doneSummaryItems} />
+
+              {job.output_download_url && (
+                <LinkButton href={job.output_download_url} download variant="primary">
+                  <Download size={16} strokeWidth={1.75} />
+                  Baixar quadros (.zip)
+                </LinkButton>
+              )}
+            </section>
+          ) : (
+            <section className="sidecard" aria-label="Resumo do pedido">
+              <h2 className="h2">Resumo do pedido</h2>
+              <KeyValueList items={orderSummaryItems} />
+
+              {shareUrl && !isExpired && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  block
+                  style={{ marginTop: 20 }}
+                  onClick={handleCopyLink}
                 >
-                  #{frame.frame_number}
-                  {frame.is_sample && isRendered && (
-                    <Recycle className="h-3 w-3 text-emerald-400" />
-                  )}
-                </div>
-              );
-            })}
-          </div>
-          <p className="mt-3 flex items-center gap-1.5 text-[11px] text-slate-400">
-            <Recycle className="h-3.5 w-3.5 text-emerald-400" />
-            Frames marcados com ícone de reciclagem foram reaproveitados diretamente da prévia.
-          </p>
-        </div>
-      )}
-
-      {/* Download CTA + 24h retention notice */}
-      {isDone && job.output_download_url && (
-        <div className="flex flex-col items-start justify-between gap-4 rounded-2xl border border-emerald-500/40 bg-emerald-500/10 p-5 sm:flex-row sm:items-center">
-          <div className="space-y-1">
-            <p className="text-sm font-semibold text-emerald-200">
-              Download direto dos frames finais (.zip)
-            </p>
-            <p className="flex items-center gap-1.5 text-xs text-slate-300">
-              <Clock className="h-3.5 w-3.5 text-amber-400" />
-              Os arquivos expiram automaticamente em 24h ({formatDateTimeBr(job.expires_at)}).
-            </p>
-          </div>
-          <a
-            href={job.output_download_url}
-            download
-            className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-6 py-3 text-sm font-semibold text-slate-950 shadow-lg shadow-emerald-500/20 transition hover:bg-emerald-400"
-          >
-            <Download className="h-4 w-4" />
-            Baixar pacote .zip
-          </a>
-        </div>
-      )}
-
-      {(isDone || isPausedCap || isFailed || isExpired) && (
-        <div className="flex justify-end border-t border-slate-800 pt-4">
-          <button
-            type="button"
-            onClick={onStartNewUpload}
-            className="rounded-xl border border-slate-700 px-5 py-2.5 text-sm font-medium text-slate-200 transition hover:border-orange-500/60 hover:text-white"
-          >
-            Iniciar novo render
-          </button>
-        </div>
-      )}
-    </div>
+                  <Link2 size={16} strokeWidth={1.5} />
+                  {linkCopied ? "Link copiado" : "Copiar link do pedido"}
+                </Button>
+              )}
+            </section>
+          )}
+        </aside>
+      </div>
+    </>
   );
 }
