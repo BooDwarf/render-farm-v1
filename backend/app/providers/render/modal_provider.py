@@ -5,7 +5,12 @@ from typing import Any
 
 from app.core.config import Settings
 from app.core.exceptions import DomainError
-from app.providers.render.base import RenderProvider, WorkerRenderPayload
+from app.providers.render.base import (
+    ProviderCapabilities,
+    ProviderJobStatus,
+    RenderProvider,
+    WorkerRenderPayload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +31,8 @@ _ALLOWED_PAYLOAD_FIELDS = frozenset(
         "frames",
         "output_zip_key",
         "output_zip_upload_url",
+        "strict_gpu",
+        "max_output_zip_bytes",
     }
 )
 
@@ -40,6 +47,7 @@ _FORBIDDEN_SECRET_SUBSTRINGS = (
 )
 
 ModalFunctionLoader = Callable[[str, str], Any]
+ModalCallLoader = Callable[[str], Any]
 
 
 def _default_modal_function_loader(app_name: str, function_name: str) -> Any:
@@ -57,16 +65,29 @@ def _default_modal_function_loader(app_name: str, function_name: str) -> Any:
     return modal.Function.lookup(app_name, function_name)
 
 
+def _default_modal_call_loader(call_id: str) -> Any:
+    """Resolve an existing Modal FunctionCall by object_id for status/cancel operations."""
+    try:
+        import modal  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise DomainError("SDK do Modal não instalado neste ambiente.") from exc
+
+    return modal.FunctionCall.from_id(call_id)
+
+
 def sanitize_modal_payload(
     payload: WorkerRenderPayload,
     *,
     linux_blender_bin: str = "/usr/local/bin/blender",
+    strict_gpu: bool | None = None,
 ) -> dict[str, Any]:
     """Serialize WorkerRenderPayload into an allowlisted dict safe for remote GPU execution."""
     raw = payload.to_dict()
     sanitized = {k: v for k, v in raw.items() if k in _ALLOWED_PAYLOAD_FIELDS}
-    # Never send Windows local paths to the Linux Modal container
+    # Never send Windows local paths to the Linux container
     sanitized["blender_executable"] = linux_blender_bin
+    if strict_gpu is not None:
+        sanitized["strict_gpu"] = strict_gpu
 
     for key in sanitized:
         lowered = key.lower()
@@ -86,12 +107,26 @@ class ModalRenderProvider(RenderProvider):
         settings: Settings,
         *,
         function_loader: ModalFunctionLoader = _default_modal_function_loader,
+        call_loader: ModalCallLoader = _default_modal_call_loader,
     ) -> None:
+        self._settings = settings
         self._app_name = settings.modal_app_name
         self._function_name = settings.modal_function_name
         self._gpu_type = settings.modal_gpu_type
         self._linux_blender_bin = settings.modal_blender_executable
+        self._max_timeout_sec = settings.modal_function_timeout_seconds
         self._function_loader = function_loader
+        self._call_loader = call_loader
+
+    def capabilities(self) -> ProviderCapabilities:
+        return ProviderCapabilities(
+            provider_name=self.provider_name,
+            gpu_type=self._gpu_type,
+            hourly_usd=self._settings.modal_hourly_usd_for_gpu(self._gpu_type),
+            max_timeout_sec=self._max_timeout_sec,
+            supports_cancel=True,
+            strict_gpu=self._settings.effective_render_strict_gpu,
+        )
 
     def _spawn_sync(self, payload_dict: dict[str, Any]) -> str:
         remote_fn = self._function_loader(self._app_name, self._function_name)
@@ -106,6 +141,7 @@ class ModalRenderProvider(RenderProvider):
         payload_dict = sanitize_modal_payload(
             payload,
             linux_blender_bin=self._linux_blender_bin,
+            strict_gpu=self._settings.effective_render_strict_gpu,
         )
         try:
             call_id = await asyncio.to_thread(self._spawn_sync, payload_dict)
@@ -130,3 +166,49 @@ class ModalRenderProvider(RenderProvider):
             self._gpu_type,
         )
         return call_id
+
+    async def get_status(self, provider_job_id: str) -> ProviderJobStatus:
+        """Poll Modal FunctionCall state without blocking the event loop."""
+
+        def _poll() -> ProviderJobStatus:
+            call = self._call_loader(provider_job_id)
+            try:
+                call.get(timeout=0)
+                return ProviderJobStatus(provider_job_id=provider_job_id, state="COMPLETED")
+            except TimeoutError:
+                return ProviderJobStatus(provider_job_id=provider_job_id, state="RUNNING")
+            except Exception as exc:
+                name = type(exc).__name__
+                if "Timeout" in name:
+                    return ProviderJobStatus(provider_job_id=provider_job_id, state="RUNNING")
+                if "Cancel" in name:
+                    return ProviderJobStatus(provider_job_id=provider_job_id, state="CANCELLED")
+                return ProviderJobStatus(
+                    provider_job_id=provider_job_id,
+                    state="FAILED",
+                    detail=str(exc),
+                )
+
+        try:
+            return await asyncio.to_thread(_poll)
+        except Exception as exc:
+            logger.warning("Failed to query Modal status for %s: %s", provider_job_id, exc)
+            return ProviderJobStatus(
+                provider_job_id=provider_job_id,
+                state="UNKNOWN",
+                detail=str(exc),
+            )
+
+    async def cancel(self, provider_job_id: str) -> bool:
+        """Cancel a running Modal FunctionCall."""
+
+        def _cancel() -> bool:
+            call = self._call_loader(provider_job_id)
+            call.cancel()
+            return True
+
+        try:
+            return await asyncio.to_thread(_cancel)
+        except Exception as exc:
+            logger.warning("Failed to cancel Modal call %s: %s", provider_job_id, exc)
+            return False

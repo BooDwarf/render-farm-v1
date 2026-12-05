@@ -41,13 +41,18 @@ class R2StorageProvider(StorageProvider):
         *,
         content_type: str = "application/octet-stream",
         expires_in_seconds: int | None = None,
+        content_length: int | None = None,
     ) -> PresignedUrl:
         ttl = expires_in_seconds or self._default_expires
-        params = {
+        params: dict[str, Any] = {
             "Bucket": self._bucket,
             "Key": object_key,
             "ContentType": content_type,
         }
+        if content_length is not None and content_length > 0:
+            # S3v4 binds ContentLength into the signed request so oversized uploads are rejected
+            params["ContentLength"] = int(content_length)
+
         url = await asyncio.to_thread(
             self._client.generate_presigned_url,
             "put_object",
@@ -156,7 +161,6 @@ class R2StorageProvider(StorageProvider):
             return 0
 
         deleted_count = 0
-        # S3 delete_objects accepts up to 1000 keys per batch
         for idx in range(0, len(unique_keys), 1000):
             batch = unique_keys[idx : idx + 1000]
             response = await asyncio.to_thread(
@@ -167,3 +171,33 @@ class R2StorageProvider(StorageProvider):
             errors = response.get("Errors", [])
             deleted_count += len(batch) - len(errors)
         return deleted_count
+
+    async def delete_prefix(self, prefix: str) -> int:
+        """List and delete all R2 objects under a prefix (e.g. 'jobs/<id>/')."""
+        cleaned = prefix.replace("\\", "/").lstrip("/")
+        if not cleaned or ".." in cleaned.split("/"):
+            raise ValueError(f"Invalid R2 prefix: {prefix!r}")
+        if not cleaned.endswith("/"):
+            cleaned = f"{cleaned}/"
+
+        def _list_all_keys() -> list[str]:
+            keys: list[str] = []
+            continuation_token: str | None = None
+            while True:
+                kwargs: dict[str, Any] = {"Bucket": self._bucket, "Prefix": cleaned}
+                if continuation_token:
+                    kwargs["ContinuationToken"] = continuation_token
+                resp = self._client.list_objects_v2(**kwargs)
+                for obj in resp.get("Contents", []):
+                    key = obj.get("Key")
+                    if key:
+                        keys.append(str(key))
+                if not resp.get("IsTruncated"):
+                    break
+                continuation_token = resp.get("NextContinuationToken")
+            return keys
+
+        keys = await asyncio.to_thread(_list_all_keys)
+        if not keys:
+            return 0
+        return await self.delete_objects(keys)

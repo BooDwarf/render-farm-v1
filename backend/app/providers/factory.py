@@ -1,25 +1,38 @@
-"""Centralized provider factory driven by Settings (.env).
+"""Centralized provider factory driven by Settings (.env) and the pluggable provider registry.
 
-v1.0 scope invariants:
 - Storage: LocalStorageProvider ("local") | R2StorageProvider ("r2")
-- Render (1 GPU per job): LocalRenderProvider ("local") | ModalRenderProvider ("modal")
-  (No RunPod/Vast, no multi-provider failover, no multi-GPU mode.)
+- Render: resolved via providers/render/registry.py ("local", "modal", "http", or custom)
+- Inspection: LocalInspectionProvider | HttpInspectionProvider | ModalInspectionProvider
 - Payment: MockPixGateway ("mock") | MercadoPagoPixGateway ("mercadopago")
 """
 
 from app.core.config import Settings
 from app.core.exceptions import DomainError
+from app.providers.inspect.base import InspectionProvider
+from app.providers.inspect.http_provider import HttpInspectionProvider
+from app.providers.inspect.local import LocalInspectionProvider
+from app.providers.inspect.modal_provider import ModalInspectionProvider
 from app.providers.payment.base import PaymentGateway
 from app.providers.payment.mercadopago_pix import MercadoPagoPixGateway
 from app.providers.payment.mock_pix import MockPixGateway
 from app.providers.render.base import RenderProvider
-from app.providers.render.local import LocalRenderProvider
-from app.providers.render.modal_provider import ModalRenderProvider
+from app.providers.render.registry import (
+    SUPPORTED_MODAL_GPUS,
+    get_render_provider_builder,
+    list_registered_render_providers,
+)
 from app.providers.storage.base import StorageProvider
 from app.providers.storage.local import LocalStorageProvider
 from app.providers.storage.r2 import R2StorageProvider
 
-SUPPORTED_MODAL_GPUS = frozenset({"L4", "L40S"})
+__all__ = [
+    "ProviderConfigurationError",
+    "SUPPORTED_MODAL_GPUS",
+    "create_storage_provider",
+    "create_render_provider",
+    "create_inspection_provider",
+    "create_payment_gateway",
+]
 
 
 class ProviderConfigurationError(DomainError):
@@ -47,44 +60,54 @@ def create_storage_provider(settings: Settings) -> StorageProvider:
         return R2StorageProvider(settings)
 
     raise ProviderConfigurationError(
-        f"STORAGE_PROVIDER '{settings.storage_provider}' não suportado na v1.0. "
+        f"STORAGE_PROVIDER '{settings.storage_provider}' não suportado. "
         "Use 'local' ou 'r2'."
     )
 
 
 def create_render_provider(settings: Settings) -> RenderProvider:
     mode = str(settings.render_provider).strip().lower()
+    builder = get_render_provider_builder(mode)
+    if builder is None:
+        supported = ", ".join(f"'{p}'" for p in list_registered_render_providers())
+        raise ProviderConfigurationError(
+            f"RENDER_PROVIDER '{settings.render_provider}' não suportado. "
+            f"Provedores registrados: {supported}."
+        )
+    return builder(settings)
+
+
+def create_inspection_provider(settings: Settings) -> InspectionProvider:
+    mode = str(settings.inspection_provider).strip().lower()
     if mode == "local":
-        return LocalRenderProvider(settings)
+        return LocalInspectionProvider(settings)
+    if mode == "http":
+        url = (settings.http_inspect_url or settings.http_worker_url).strip()
+        if not url:
+            raise ProviderConfigurationError(
+                "Configuração incompleta para INSPECTION_PROVIDER=http. "
+                "Defina HTTP_INSPECT_URL ou HTTP_WORKER_URL."
+            )
+        return HttpInspectionProvider(settings)
     if mode == "modal":
-        missing: list[str] = []
         if not settings.modal_app_name.strip():
-            missing.append("MODAL_APP_NAME")
-        if not settings.modal_function_name.strip():
-            missing.append("MODAL_FUNCTION_NAME")
-        if missing:
             raise ProviderConfigurationError(
-                f"Configuração incompleta para RENDER_PROVIDER=modal. Faltam: {', '.join(missing)}."
+                "Configuração incompleta para INSPECTION_PROVIDER=modal. Falta MODAL_APP_NAME."
             )
-        gpu = str(settings.modal_gpu_type).strip().upper()
-        if gpu not in SUPPORTED_MODAL_GPUS:
-            raise ProviderConfigurationError(
-                f"MODAL_GPU_TYPE '{settings.modal_gpu_type}' inválido. Use 'L4' ou 'L40S'."
-            )
-        return ModalRenderProvider(settings)
+        return ModalInspectionProvider(settings)
 
     raise ProviderConfigurationError(
-        f"RENDER_PROVIDER '{settings.render_provider}' não suportado na v1.0. "
-        "Apenas 'local' e 'modal' são suportados."
+        f"INSPECTION_PROVIDER '{settings.inspection_provider}' não suportado. "
+        "Use 'local', 'http' ou 'modal'."
     )
 
 
 def create_payment_gateway(settings: Settings) -> PaymentGateway:
     mode = str(settings.payment_gateway).strip().lower()
     if mode == "mock":
-        if settings.app_env == "production":
+        if settings.app_env in {"production", "staging"}:
             raise ProviderConfigurationError(
-                "PAYMENT_GATEWAY=mock não é permitido em produção. Configure 'mercadopago'."
+                "PAYMENT_GATEWAY=mock não é permitido em produção/staging. Configure 'mercadopago'."
             )
         return MockPixGateway(settings)
     if mode == "mercadopago":
@@ -96,6 +119,6 @@ def create_payment_gateway(settings: Settings) -> PaymentGateway:
         return MercadoPagoPixGateway(settings)
 
     raise ProviderConfigurationError(
-        f"PAYMENT_GATEWAY '{settings.payment_gateway}' não suportado na v1.0. "
+        f"PAYMENT_GATEWAY '{settings.payment_gateway}' não suportado. "
         "Use 'mock' ou 'mercadopago'."
     )

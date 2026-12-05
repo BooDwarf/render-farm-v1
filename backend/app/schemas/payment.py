@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class PixPaymentResponse(BaseModel):
@@ -35,3 +35,12 @@ class CleanupResponse(BaseModel):
     expired_jobs_count: int
     deleted_objects_count: int
     expired_job_ids: list[str]
+
+
+class ReconcileResponse(BaseModel):
+    synced_payments: int = 0
+    retried_paid_dispatches: int = 0
+    failed_stuck_jobs: int = 0
+    refunded_payments: int = 0
+    cancelled_provider_jobs: int = 0
+    actions: list[str] = Field(default_factory=list)

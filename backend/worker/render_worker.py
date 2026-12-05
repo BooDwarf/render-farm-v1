@@ -5,8 +5,8 @@ This module NEVER imports `app.*`, SQLAlchemy, or boto3, and NEVER reads
 DATABASE_URL, Pix keys, or R2 master credentials. It operates strictly on
 job-scoped presigned URLs and an ephemeral HMAC callback token.
 
-Can be executed as a standalone process (LocalProvider) or called directly
-inside a serverless Linux GPU container (ModalProvider).
+Can be executed as a standalone process (LocalProvider), inside Modal.com
+(ModalProvider), or inside any Docker GPU host (HttpRenderProvider).
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 import time
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,6 +32,8 @@ logger = logging.getLogger("render_worker")
 
 DEVICE_UNAVAILABLE_EXIT_CODE = 42
 DEVICE_UNAVAILABLE_MARKER = "<<<DEVICE_UNAVAILABLE>>>"
+DEFAULT_MAX_OUTPUT_ZIP_BYTES = 4_800_000_000  # 4.8 GB (under S3/R2 5 GB single-PUT limit)
+UPLOAD_CHUNK_SIZE = 256 * 1024
 
 _GPU_ERROR_MARKERS = (
     "cuda_error_out_of_memory",
@@ -151,18 +153,22 @@ BlenderRunner = Callable[
 ]
 
 
-def device_fallback_chain(preferred_device: str) -> list[str]:
-    """Return ordered Cycles device fallback sequence: OPTIX -> CUDA -> CPU."""
+def device_fallback_chain(preferred_device: str, *, strict_gpu: bool = False) -> list[str]:
+    """Return ordered Cycles device fallback sequence.
+
+    When strict_gpu=True (cloud GPU nodes), never silently fall back to CPU so a
+    VRAM error fails fast instead of burning GPU billing on CPU rendering.
+    """
     normalized = (preferred_device or "OPTIX").upper()
     if normalized == "OPTIX":
-        return ["OPTIX", "CUDA", "CPU"]
+        return ["OPTIX", "CUDA"] if strict_gpu else ["OPTIX", "CUDA", "CPU"]
     if normalized == "CUDA":
-        return ["CUDA", "CPU"]
+        return ["CUDA"] if strict_gpu else ["CUDA", "CPU"]
     return ["CPU"]
 
 
 def is_gpu_or_vram_error(returncode: int, stdout: str, stderr: str) -> bool:
-    """Detect whether a Blender failure should trigger GPU -> CUDA -> CPU fallback."""
+    """Detect whether a Blender failure is a GPU/VRAM error."""
     if returncode == DEVICE_UNAVAILABLE_EXIT_CODE:
         return True
     combined = f"{stdout}\n{stderr}".lower()
@@ -212,7 +218,6 @@ def _find_rendered_frame(output_dir: Path, frame_number: int) -> Path | None:
     for candidate in sorted(output_dir.iterdir()):
         if candidate.is_file() and candidate.name.startswith(pattern_prefix):
             return candidate
-    # Fallback: check any newly generated file containing the frame number
     candidates = [
         p
         for p in sorted(output_dir.iterdir())
@@ -264,14 +269,79 @@ def _default_blender_runner(
         )
 
 
-def _download_file(client: httpx.Client, url: str, dest: Path) -> Path:
+def _is_retryable_http_exc(exc: Exception) -> bool:
+    if isinstance(exc, httpx.TransportError):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code == 429 or exc.response.status_code >= 500
+    return False
+
+
+def _retry_http(
+    operation: Callable[[], Any],
+    *,
+    max_attempts: int = 3,
+    backoff_base_sec: float = 1.0,
+    op_name: str = "http_request",
+) -> Any:
+    """Retry transient network / 5xx / 429 errors (e.g. cold-start API or R2 hiccups)."""
+    last_exc: Exception | None = None
+    attempts = max(1, max_attempts)
+    for attempt in range(1, attempts + 1):
+        try:
+            return operation()
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= attempts or not _is_retryable_http_exc(exc):
+                raise
+            delay = backoff_base_sec * (2 ** (attempt - 1))
+            logger.warning(
+                "Transient error in %s (attempt %s/%s): %s. Retrying in %.2fs.",
+                op_name,
+                attempt,
+                attempts,
+                exc,
+                delay,
+            )
+            if delay > 0:
+                time.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
+
+
+def _file_chunk_iterator(path: Path, chunk_size: int = UPLOAD_CHUNK_SIZE) -> Iterator[bytes]:
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            yield chunk
+
+
+def _download_file(
+    client: httpx.Client,
+    url: str,
+    dest: Path,
+    *,
+    max_attempts: int = 3,
+    backoff_base_sec: float = 1.0,
+) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with client.stream("GET", url, timeout=300.0) as resp:
-        resp.raise_for_status()
-        with dest.open("wb") as fh:
-            for chunk in resp.iter_bytes(chunk_size=1024 * 256):
-                fh.write(chunk)
-    return dest
+
+    def _do() -> Path:
+        with client.stream("GET", url, timeout=300.0) as resp:
+            resp.raise_for_status()
+            with dest.open("wb") as fh:
+                for chunk in resp.iter_bytes(chunk_size=UPLOAD_CHUNK_SIZE):
+                    fh.write(chunk)
+        return dest
+
+    return _retry_http(
+        _do,
+        max_attempts=max_attempts,
+        backoff_base_sec=backoff_base_sec,
+        op_name="download_file",
+    )
 
 
 def _upload_file(
@@ -279,15 +349,31 @@ def _upload_file(
     url: str,
     source: Path,
     content_type: str = "application/octet-stream",
+    *,
+    max_attempts: int = 3,
+    backoff_base_sec: float = 1.0,
 ) -> None:
-    data = source.read_bytes()
-    resp = client.put(
-        url,
-        content=data,
-        headers={"Content-Type": content_type},
-        timeout=300.0,
+    """Stream file upload from disk (never loads multi-GB zips into RAM) with retry."""
+    file_size = source.stat().st_size
+
+    def _do() -> None:
+        resp = client.put(
+            url,
+            content=_file_chunk_iterator(source),
+            headers={
+                "Content-Type": content_type,
+                "Content-Length": str(file_size),
+            },
+            timeout=300.0,
+        )
+        resp.raise_for_status()
+
+    _retry_http(
+        _do,
+        max_attempts=max_attempts,
+        backoff_base_sec=backoff_base_sec,
+        op_name="upload_file",
     )
-    resp.raise_for_status()
 
 
 def _post_callback(
@@ -296,15 +382,66 @@ def _post_callback(
     path: str,
     callback_token: str,
     body: dict[str, Any],
+    *,
+    max_attempts: int = 3,
+    backoff_base_sec: float = 1.0,
 ) -> None:
     url = f"{callback_base_url.rstrip('/')}/{path.lstrip('/')}"
-    resp = client.post(
-        url,
-        json=body,
-        headers={"Authorization": f"Bearer {callback_token}"},
-        timeout=30.0,
+
+    def _do() -> None:
+        resp = client.post(
+            url,
+            json=body,
+            headers={"Authorization": f"Bearer {callback_token}"},
+            timeout=30.0,
+        )
+        resp.raise_for_status()
+
+    _retry_http(
+        _do,
+        max_attempts=max_attempts,
+        backoff_base_sec=backoff_base_sec,
+        op_name=f"callback:{path}",
     )
-    resp.raise_for_status()
+
+
+def _package_and_upload_zip(
+    *,
+    client: httpx.Client,
+    job_id: str,
+    tmp_root: Path,
+    packaged_files: list[Path],
+    payload: dict[str, Any],
+    max_zip_bytes: int,
+    http_retries: int,
+    http_backoff_sec: float,
+) -> str | None:
+    """Assemble and stream-upload output ZIP (used for COMPLETED and partial PAUSED_BUDGET_CAP)."""
+    upload_url = payload.get("output_zip_upload_url")
+    if not packaged_files or not upload_url:
+        return None
+
+    zip_path = tmp_root / f"render_{job_id}.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for file_path in sorted(packaged_files, key=lambda p: p.name):
+            zf.write(file_path, arcname=file_path.name)
+
+    zip_size = zip_path.stat().st_size
+    if max_zip_bytes > 0 and zip_size > max_zip_bytes:
+        raise ValueError(
+            f"O arquivo .zip final ({zip_size} bytes) excedeu o limite máximo suportado "
+            f"de {max_zip_bytes} bytes para upload."
+        )
+
+    _upload_file(
+        client,
+        str(upload_url),
+        zip_path,
+        content_type="application/zip",
+        max_attempts=http_retries,
+        backoff_base_sec=http_backoff_sec,
+    )
+    return str(payload.get("output_zip_key") or "") or None
 
 
 def _render_frame_with_fallback(
@@ -319,8 +456,9 @@ def _render_frame_with_fallback(
     scale_factor: float,
     remaining_sec: float,
     blender_runner: BlenderRunner,
+    frame_transient_retries: int = 1,
 ) -> tuple[BlenderFrameRunResult, str]:
-    """Run Blender for one frame trying OPTIX -> CUDA -> CPU on GPU/VRAM errors."""
+    """Run Blender for one frame with device fallback and 1 transient retry on non-GPU errors."""
     frame_dir.mkdir(parents=True, exist_ok=True)
     output_pattern = frame_dir / "frame_######"
     started = time.monotonic()
@@ -329,57 +467,73 @@ def _render_frame_with_fallback(
     last_device = active_devices[0]
 
     for idx, device in enumerate(active_devices):
-        elapsed = time.monotonic() - started
-        left = remaining_sec - elapsed
-        if left <= 0.5:
-            return (
-                BlenderFrameRunResult(
-                    returncode=-9,
-                    stdout="",
-                    stderr="Budget cap exceeded before fallback retry.",
-                    wall_sec=round(elapsed, 4),
-                    timed_out=True,
-                    output_file=None,
-                ),
-                device,
+        attempts_left = max(0, frame_transient_retries)
+        while True:
+            elapsed = time.monotonic() - started
+            left = remaining_sec - elapsed
+            if left <= 0.5:
+                return (
+                    BlenderFrameRunResult(
+                        returncode=-9,
+                        stdout="",
+                        stderr="Budget cap exceeded before fallback retry.",
+                        wall_sec=round(elapsed, 4),
+                        timed_out=True,
+                        output_file=None,
+                    ),
+                    device,
+                )
+
+            cmd = build_render_command(
+                blender_executable=blender_executable,
+                blend_path=blend_path,
+                config_script_path=config_script_path,
+                output_pattern=output_pattern,
+                frame_number=frame_number,
+                device=device,
+                output_format=output_format,
+                scale_factor=scale_factor,
             )
-
-        cmd = build_render_command(
-            blender_executable=blender_executable,
-            blend_path=blend_path,
-            config_script_path=config_script_path,
-            output_pattern=output_pattern,
-            frame_number=frame_number,
-            device=device,
-            output_format=output_format,
-            scale_factor=scale_factor,
-        )
-        logger.info(
-            "Rendering frame %s with device=%s (budget_left=%.1fs)",
-            frame_number,
-            device,
-            left,
-        )
-        result = blender_runner(cmd, left, frame_dir, frame_number)
-        last_result = result
-        last_device = device
-
-        if result.timed_out:
-            return result, device
-        if result.returncode == 0 and result.output_file is not None:
-            return result, device
-
-        has_next = idx + 1 < len(active_devices)
-        if has_next and is_gpu_or_vram_error(result.returncode, result.stdout, result.stderr):
-            logger.warning(
-                "Device %s failed for frame %s (rc=%s). Falling back to %s.",
-                device,
+            logger.info(
+                "Rendering frame %s with device=%s (budget_left=%.1fs)",
                 frame_number,
-                result.returncode,
-                active_devices[idx + 1],
+                device,
+                left,
             )
-            continue
-        return result, device
+            result = blender_runner(cmd, left, frame_dir, frame_number)
+            last_result = result
+            last_device = device
+
+            if result.timed_out:
+                return result, device
+            if result.returncode == 0 and result.output_file is not None:
+                return result, device
+
+            if is_gpu_or_vram_error(result.returncode, result.stdout, result.stderr):
+                has_next = idx + 1 < len(active_devices)
+                if has_next:
+                    logger.warning(
+                        "Device %s failed for frame %s (rc=%s). Falling back to %s.",
+                        device,
+                        frame_number,
+                        result.returncode,
+                        active_devices[idx + 1],
+                    )
+                    break
+                return result, device
+
+            # Non-GPU error: retry the single frame once if budget allows
+            if attempts_left > 0 and (remaining_sec - (time.monotonic() - started)) > 5.0:
+                attempts_left -= 1
+                logger.warning(
+                    "Frame %s failed (rc=%s); retrying frame once on device=%s.",
+                    frame_number,
+                    result.returncode,
+                    device,
+                )
+                continue
+
+            return result, device
 
     assert last_result is not None
     return last_result, last_device
@@ -390,12 +544,16 @@ def execute_worker_payload(
     *,
     http_client: httpx.Client | None = None,
     blender_runner: BlenderRunner = _default_blender_runner,
+    http_retries: int = 3,
+    http_backoff_sec: float = 0.5,
 ) -> dict[str, Any]:
     """Execute a preview or full render job payload using only presigned URLs."""
     job_id = str(payload["job_id"])
     mode = str(payload["mode"])  # "preview" | "full"
     blender_executable = str(payload.get("blender_executable", "blender"))
     preferred_device = str(payload.get("cycles_device", "OPTIX"))
+    strict_gpu = bool(payload.get("strict_gpu", False))
+    max_zip_bytes = int(payload.get("max_output_zip_bytes", DEFAULT_MAX_OUTPUT_ZIP_BYTES))
     output_format = str(payload.get("effective_output_format", "PNG")).upper()
     scale_factor = float(payload.get("resolution_scale_factor", 1.0))
     is_still_preview = bool(payload.get("is_still_image", False)) and mode == "preview"
@@ -409,9 +567,10 @@ def execute_worker_payload(
     owns_client = http_client is None
     client = http_client or httpx.Client(follow_redirects=True)
 
-    active_devices = device_fallback_chain(preferred_device)
+    active_devices = device_fallback_chain(preferred_device, strict_gpu=strict_gpu)
     used_device = active_devices[0]
     pure_times: list[float] = []
+    overhead_times: list[float] = []
     rendered_frames_count = 0
     reused_frames_count = 0
 
@@ -429,29 +588,40 @@ def execute_worker_payload(
                     "stage",
                     callback_token,
                     {"stage": "RENDERING"},
+                    max_attempts=http_retries,
+                    backoff_base_sec=http_backoff_sec,
                 )
 
-            # Download input .blend via presigned URL (only if at least one frame needs rendering)
             needs_blender = any(not bool(f.get("already_rendered")) for f in frames)
             if needs_blender:
-                _download_file(client, str(payload["blend_download_url"]), blend_path)
+                _download_file(
+                    client,
+                    str(payload["blend_download_url"]),
+                    blend_path,
+                    max_attempts=http_retries,
+                    backoff_base_sec=http_backoff_sec,
+                )
 
             package_dir = tmp_root / "package"
             package_dir.mkdir(parents=True, exist_ok=True)
             packaged_files: list[Path] = []
 
-            # Start strict budget clock for rendering (overdraft = 0)
             render_clock_start = time.monotonic()
 
             for frame_spec in frames:
                 frame_num = int(frame_spec["frame_number"])
                 already_rendered = bool(frame_spec.get("already_rendered", False))
 
-                # Full render frame reuse ("Teste que vira entrega")
                 if mode == "full" and already_rendered and frame_spec.get("clean_download_url"):
                     ext = extension_for_format(output_format)
                     reused_path = package_dir / f"frame_{frame_num:06d}{ext}"
-                    _download_file(client, str(frame_spec["clean_download_url"]), reused_path)
+                    _download_file(
+                        client,
+                        str(frame_spec["clean_download_url"]),
+                        reused_path,
+                        max_attempts=http_retries,
+                        backoff_base_sec=http_backoff_sec,
+                    )
                     packaged_files.append(reused_path)
                     reused_frames_count += 1
                     logger.info(
@@ -465,6 +635,21 @@ def execute_worker_payload(
                 remaining_sec = budget_limit_sec - elapsed_sec
                 if remaining_sec <= 0.5:
                     outcome = "PAUSED_BUDGET_CAP" if mode == "full" else "FAILED"
+                    partial_zip_key: str | None = None
+                    if mode == "full" and packaged_files:
+                        try:
+                            partial_zip_key = _package_and_upload_zip(
+                                client=client,
+                                job_id=job_id,
+                                tmp_root=tmp_root,
+                                packaged_files=packaged_files,
+                                payload=payload,
+                                max_zip_bytes=max_zip_bytes,
+                                http_retries=http_retries,
+                                http_backoff_sec=http_backoff_sec,
+                            )
+                        except Exception:
+                            logger.exception("Failed to package partial zip for job %s", job_id)
                     msg = (
                         "Teto de tempo contratado atingido (overdraft = 0). "
                         f"{rendered_frames_count + reused_frames_count} frame(s) foram preservados."
@@ -480,20 +665,25 @@ def execute_worker_payload(
                             "mode": mode,
                             "outcome": outcome,
                             "pure_render_sec_list": pure_times,
+                            "per_frame_overhead_sec_list": overhead_times,
+                            "output_zip_key": partial_zip_key,
                             "device_used": used_device,
                             "error_message": msg,
                         },
+                        max_attempts=http_retries,
+                        backoff_base_sec=http_backoff_sec,
                     )
                     return {
                         "outcome": outcome,
                         "rendered_frames": rendered_frames_count,
                         "reused_frames": reused_frames_count,
                         "pure_render_sec_list": pure_times,
+                        "per_frame_overhead_sec_list": overhead_times,
+                        "output_zip_key": partial_zip_key,
                         "device_used": used_device,
                     }
 
                 frame_work_dir = tmp_root / f"f_{frame_num:06d}"
-                # Render PNG for still preview when source format is EXR (Pillow compatibility)
                 render_fmt = (
                     "PNG" if (is_still_preview and "EXR" in output_format) else output_format
                 )
@@ -511,12 +701,26 @@ def execute_worker_payload(
                     blender_runner=blender_runner,
                 )
                 used_device = chosen_device
-                # Stick to fallback device for subsequent frames in this job
                 if chosen_device in active_devices:
                     active_devices = active_devices[active_devices.index(chosen_device) :]
 
                 if result.timed_out:
                     outcome = "PAUSED_BUDGET_CAP" if mode == "full" else "FAILED"
+                    partial_zip_key = None
+                    if mode == "full" and packaged_files:
+                        try:
+                            partial_zip_key = _package_and_upload_zip(
+                                client=client,
+                                job_id=job_id,
+                                tmp_root=tmp_root,
+                                packaged_files=packaged_files,
+                                payload=payload,
+                                max_zip_bytes=max_zip_bytes,
+                                http_retries=http_retries,
+                                http_backoff_sec=http_backoff_sec,
+                            )
+                        except Exception:
+                            logger.exception("Failed to package partial zip for job %s", job_id)
                     msg = (
                         "Teto rígido de tempo contratado atingido durante a renderização "
                         f"do frame {frame_num} (overdraft = 0). "
@@ -536,21 +740,35 @@ def execute_worker_payload(
                             "mode": mode,
                             "outcome": outcome,
                             "pure_render_sec_list": pure_times,
+                            "per_frame_overhead_sec_list": overhead_times,
+                            "output_zip_key": partial_zip_key,
                             "device_used": used_device,
                             "error_message": msg,
                         },
+                        max_attempts=http_retries,
+                        backoff_base_sec=http_backoff_sec,
                     )
                     return {
                         "outcome": outcome,
                         "rendered_frames": rendered_frames_count,
                         "reused_frames": reused_frames_count,
                         "pure_render_sec_list": pure_times,
+                        "per_frame_overhead_sec_list": overhead_times,
+                        "output_zip_key": partial_zip_key,
                         "device_used": used_device,
                     }
 
                 if result.returncode != 0 or result.output_file is None:
                     err_excerpt = (result.stderr or result.stdout)[-400:].strip()
-                    msg = f"Falha ao renderizar o frame {frame_num} no Cycles."
+                    if strict_gpu and is_gpu_or_vram_error(
+                        result.returncode, result.stdout, result.stderr
+                    ):
+                        msg = (
+                            f"A cena excedeu a memória da GPU (VRAM) no frame {frame_num}. "
+                            "Reduza texturas, subdivisões ou resolução e tente novamente."
+                        )
+                    else:
+                        msg = f"Falha ao renderizar o frame {frame_num} no Cycles."
                     if err_excerpt:
                         logger.error("Blender render failure frame %s: %s", frame_num, err_excerpt)
                     _post_callback(
@@ -562,15 +780,19 @@ def execute_worker_payload(
                             "mode": mode,
                             "outcome": "FAILED",
                             "pure_render_sec_list": pure_times,
+                            "per_frame_overhead_sec_list": overhead_times,
                             "device_used": used_device,
                             "error_message": msg,
                         },
+                        max_attempts=http_retries,
+                        backoff_base_sec=http_backoff_sec,
                     )
                     return {
                         "outcome": "FAILED",
                         "rendered_frames": rendered_frames_count,
                         "reused_frames": reused_frames_count,
                         "pure_render_sec_list": pure_times,
+                        "per_frame_overhead_sec_list": overhead_times,
                         "device_used": used_device,
                     }
 
@@ -583,7 +805,9 @@ def execute_worker_payload(
                     if parsed_timing is not None
                     else max(0.01, result.wall_sec)
                 )
+                overhead_sec = max(0.0, round(result.wall_sec - pure_sec, 4))
                 pure_times.append(pure_sec)
+                overhead_times.append(overhead_sec)
 
                 clean_key_reported: str | None = None
                 watermarked_key_reported: str | None = None
@@ -594,6 +818,8 @@ def execute_worker_payload(
                             client,
                             str(frame_spec["clean_upload_url"]),
                             result.output_file,
+                            max_attempts=http_retries,
+                            backoff_base_sec=http_backoff_sec,
                         )
                         clean_key_reported = str(frame_spec.get("clean_key") or "")
 
@@ -605,6 +831,8 @@ def execute_worker_payload(
                             str(frame_spec["watermarked_upload_url"]),
                             wm_path,
                             content_type="image/jpeg",
+                            max_attempts=http_retries,
+                            backoff_base_sec=http_backoff_sec,
                         )
                         watermarked_key_reported = str(frame_spec.get("watermarked_key") or "")
 
@@ -620,16 +848,20 @@ def execute_worker_payload(
                             "r2_clean_key": clean_key_reported,
                             "r2_watermarked_key": watermarked_key_reported,
                             "pure_render_sec": pure_sec,
+                            "overhead_sec": overhead_sec,
                         },
+                        max_attempts=http_retries,
+                        backoff_base_sec=http_backoff_sec,
                     )
                     rendered_frames_count += 1
                 else:
-                    # Full render mode: upload clean frame and keep for ZIP packaging
                     if frame_spec.get("clean_upload_url"):
                         _upload_file(
                             client,
                             str(frame_spec["clean_upload_url"]),
                             result.output_file,
+                            max_attempts=http_retries,
+                            backoff_base_sec=http_backoff_sec,
                         )
                         clean_key_reported = str(frame_spec.get("clean_key") or "")
 
@@ -643,7 +875,10 @@ def execute_worker_payload(
                             "is_sample": False,
                             "r2_clean_key": clean_key_reported,
                             "pure_render_sec": pure_sec,
+                            "overhead_sec": overhead_sec,
                         },
+                        max_attempts=http_retries,
+                        backoff_base_sec=http_backoff_sec,
                     )
                     dest_in_pkg = package_dir / f"frame_{frame_num:06d}{result.output_file.suffix}"
                     dest_in_pkg.write_bytes(result.output_file.read_bytes())
@@ -659,20 +894,19 @@ def execute_worker_payload(
                     "stage",
                     callback_token,
                     {"stage": "PACKAGING"},
+                    max_attempts=http_retries,
+                    backoff_base_sec=http_backoff_sec,
                 )
-                zip_path = tmp_root / f"render_{job_id}.zip"
-                with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                    for file_path in sorted(packaged_files, key=lambda p: p.name):
-                        zf.write(file_path, arcname=file_path.name)
-
-                if payload.get("output_zip_upload_url"):
-                    _upload_file(
-                        client,
-                        str(payload["output_zip_upload_url"]),
-                        zip_path,
-                        content_type="application/zip",
-                    )
-                    output_zip_key = str(payload.get("output_zip_key") or "")
+                output_zip_key = _package_and_upload_zip(
+                    client=client,
+                    job_id=job_id,
+                    tmp_root=tmp_root,
+                    packaged_files=packaged_files,
+                    payload=payload,
+                    max_zip_bytes=max_zip_bytes,
+                    http_retries=http_retries,
+                    http_backoff_sec=http_backoff_sec,
+                )
 
             _post_callback(
                 client,
@@ -683,15 +917,19 @@ def execute_worker_payload(
                     "mode": mode,
                     "outcome": "COMPLETED",
                     "pure_render_sec_list": pure_times,
+                    "per_frame_overhead_sec_list": overhead_times,
                     "output_zip_key": output_zip_key,
                     "device_used": used_device,
                 },
+                max_attempts=http_retries,
+                backoff_base_sec=http_backoff_sec,
             )
             return {
                 "outcome": "COMPLETED",
                 "rendered_frames": rendered_frames_count,
                 "reused_frames": reused_frames_count,
                 "pure_render_sec_list": pure_times,
+                "per_frame_overhead_sec_list": overhead_times,
                 "output_zip_key": output_zip_key,
                 "device_used": used_device,
             }
@@ -707,9 +945,12 @@ def execute_worker_payload(
                     "mode": mode,
                     "outcome": "FAILED",
                     "pure_render_sec_list": pure_times,
+                    "per_frame_overhead_sec_list": overhead_times,
                     "device_used": used_device,
                     "error_message": f"Erro inesperado no worker de renderização: {exc}",
                 },
+                max_attempts=http_retries,
+                backoff_base_sec=http_backoff_sec,
             )
         except Exception:
             logger.exception("Failed to send failure callback for job %s", job_id)
@@ -718,6 +959,7 @@ def execute_worker_payload(
             "rendered_frames": rendered_frames_count,
             "reused_frames": reused_frames_count,
             "pure_render_sec_list": pure_times,
+            "per_frame_overhead_sec_list": overhead_times,
             "device_used": used_device,
         }
     finally:

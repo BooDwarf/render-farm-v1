@@ -28,6 +28,7 @@ from app.services.inspection_service import InspectionExecutionError
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     settings = get_settings()
     configure_logging(debug=settings.app_debug)
+    settings.validate_runtime_security()
     yield
     await dispose_engine()
 

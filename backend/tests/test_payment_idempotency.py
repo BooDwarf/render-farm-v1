@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import time
 from collections.abc import AsyncGenerator
 from pathlib import Path
 
@@ -206,11 +207,12 @@ async def test_mercadopago_pix_charge_and_duplicate_webhook_idempotency(
             mp_state["status"] = "approved"
             mp_state["date_approved"] = "2026-12-04T16:30:00Z"
 
+            fresh_ts = str(int(time.time()))
             sig = _sign_mp_webhook(
                 secret=settings.mercadopago_webhook_secret,
                 data_id="987654321",
                 request_id="req-valid-1",
-                ts="1700000100",
+                ts=fresh_ts,
             )
             headers = {"x-request-id": "req-valid-1", "x-signature": sig}
 

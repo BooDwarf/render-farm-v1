@@ -6,10 +6,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings, get_settings
 from app.db.session import get_db_session
 from app.providers.factory import (
+    create_inspection_provider,
     create_payment_gateway,
     create_render_provider,
     create_storage_provider,
 )
+from app.providers.inspect.base import InspectionProvider
 from app.providers.payment.base import PaymentGateway
 from app.providers.render.base import RenderProvider
 from app.providers.storage.base import StorageProvider
@@ -29,6 +31,10 @@ def get_render_provider(settings: SettingsDep) -> RenderProvider:
     return create_render_provider(settings)
 
 
+def get_inspection_provider(settings: SettingsDep) -> InspectionProvider:
+    return create_inspection_provider(settings)
+
+
 def get_payment_gateway(settings: SettingsDep) -> PaymentGateway:
     return create_payment_gateway(settings)
 
@@ -39,6 +45,7 @@ def get_inspect_runner() -> InspectRunner:
 
 StorageDep = Annotated[StorageProvider, Depends(get_storage_provider)]
 RenderProviderDep = Annotated[RenderProvider, Depends(get_render_provider)]
+InspectionProviderDep = Annotated[InspectionProvider, Depends(get_inspection_provider)]
 PaymentGatewayDep = Annotated[PaymentGateway, Depends(get_payment_gateway)]
 InspectRunnerDep = Annotated[InspectRunner, Depends(get_inspect_runner)]
 
@@ -48,14 +55,24 @@ def get_job_service(
     storage: StorageDep,
     settings: SettingsDep,
     render_provider: RenderProviderDep,
+    inspection_provider: InspectionProviderDep,
     inspect_runner: InspectRunnerDep,
 ) -> JobService:
+    # Preserve test override compatibility when a test overrides get_inspect_runner
+    if inspect_runner is not run_blender_inspection:
+        return JobService(
+            session=session,
+            storage=storage,
+            settings=settings,
+            render_provider=render_provider,
+            inspect_runner=inspect_runner,
+        )
     return JobService(
         session=session,
         storage=storage,
         settings=settings,
         render_provider=render_provider,
-        inspect_runner=inspect_runner,
+        inspection_provider=inspection_provider,
     )
 
 

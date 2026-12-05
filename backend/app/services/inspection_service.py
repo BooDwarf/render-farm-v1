@@ -1,6 +1,8 @@
 import asyncio
+import contextlib
 import json
 import logging
+import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +34,72 @@ SUPPORTED_IMAGE_FORMATS = frozenset(
 VIDEO_OUTPUT_FORMATS = frozenset({"FFMPEG", "AVI_JPEG", "AVI_RAW"})
 
 MIN_RECOMMENDED_BLENDER_VERSION = (4, 2, 0)
+
+DEFAULT_MAX_FRAMES = 1000
+DEFAULT_MAX_RESOLUTION_WIDTH = 8192
+DEFAULT_MAX_RESOLUTION_HEIGHT = 8192
+DEFAULT_MAX_SAMPLES = 4096
+
+# Allowlist of OS-level environment variables safe for the local Blender inspection subprocess.
+# Never inherit DATABASE_URL, SECRET_KEY, R2_*, MERCADOPAGO_*, or INTERNAL_* tokens.
+_SAFE_INSPECT_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "COMMONPROGRAMFILES",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+    }
+)
+
+_inspect_semaphore: asyncio.Semaphore | None = None
+_inspect_semaphore_limit: int = 0
+
+
+def _get_inspect_semaphore(max_concurrency: int) -> asyncio.Semaphore:
+    global _inspect_semaphore, _inspect_semaphore_limit
+    limit = max(1, max_concurrency)
+    if _inspect_semaphore is None or _inspect_semaphore_limit != limit:
+        _inspect_semaphore = asyncio.Semaphore(limit)
+        _inspect_semaphore_limit = limit
+    return _inspect_semaphore
+
+
+def build_sanitized_inspect_env() -> dict[str, str]:
+    """Return a minimal environment stripped of DB, storage, payment, and app secrets."""
+    env = {k: v for k, v in os.environ.items() if k.upper() in _SAFE_INSPECT_ENV_KEYS}
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
+def _build_posix_memory_limiter(memory_limit_mb: int | None) -> Any:
+    """Build a POSIX preexec_fn capping virtual memory (RLIMIT_AS) against decompression bombs."""
+    if os.name == "nt" or not memory_limit_mb or memory_limit_mb <= 0:
+        return None
+    try:
+        import resource
+    except ImportError:
+        return None
+
+    limit_bytes = int(memory_limit_mb) * 1024 * 1024
+
+    def _set_limits() -> None:
+        with contextlib.suppress(ValueError, OSError):
+            resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
+
+    return _set_limits
 
 
 class InspectionExecutionError(DomainError):
@@ -110,8 +178,12 @@ def evaluate_inspection_report(
     raw_report: dict[str, Any],
     *,
     worker_blender_version: str,
+    max_frames: int = DEFAULT_MAX_FRAMES,
+    max_resolution_width: int = DEFAULT_MAX_RESOLUTION_WIDTH,
+    max_resolution_height: int = DEFAULT_MAX_RESOLUTION_HEIGHT,
+    max_samples: int = DEFAULT_MAX_SAMPLES,
 ) -> InspectionEvaluation:
-    """Apply v1.0 Cycles-only acceptance/rejection rules and build PT-BR messages."""
+    """Apply Cycles-only + resource limit acceptance/rejection rules and build PT-BR messages."""
     rejection_reasons: list[str] = []
     warnings: list[str] = []
 
@@ -141,6 +213,35 @@ def evaluate_inspection_report(
         rejection_reasons.append(
             f"Intervalo de frames inválido ({frame_start} a {frame_end}). "
             "Verifique os parâmetros Frame Start e Frame End na cena."
+        )
+    elif max_frames > 0 and total_frames > max_frames:
+        rejection_reasons.append(
+            f"A cena possui {total_frames} frames, excedendo o limite máximo de "
+            f"{max_frames} frames por job. Divida o intervalo em envios menores."
+        )
+
+    resolution_x = int(raw_report.get("resolution_x", 0))
+    resolution_y = int(raw_report.get("resolution_y", 0))
+    resolution_percentage = int(raw_report.get("resolution_percentage", 100))
+    samples = int(raw_report.get("samples", 0))
+
+    effective_x = round(resolution_x * resolution_percentage / 100)
+    effective_y = round(resolution_y * resolution_percentage / 100)
+    if (resolution_x > 0 or resolution_y > 0) and (
+        effective_x <= 0
+        or effective_y <= 0
+        or (max_resolution_width > 0 and effective_x > max_resolution_width)
+        or (max_resolution_height > 0 and effective_y > max_resolution_height)
+    ):
+        rejection_reasons.append(
+            f"Resolução efetiva ({effective_x} × {effective_y}) fora do limite permitido "
+            f"(máximo {max_resolution_width} × {max_resolution_height})."
+        )
+
+    if max_samples > 0 and samples > max_samples:
+        rejection_reasons.append(
+            f"A cena está configurada com {samples} amostras no Cycles, acima do limite "
+            f"máximo de {max_samples} amostras por job."
         )
 
     # Unpacked external textures/assets -> reject with step-by-step Pack Resources guide
@@ -241,10 +342,10 @@ def evaluate_inspection_report(
         "frame_end": frame_end,
         "frame_step": frame_step,
         "total_frames": total_frames,
-        "resolution_x": int(raw_report.get("resolution_x", 0)),
-        "resolution_y": int(raw_report.get("resolution_y", 0)),
-        "resolution_percentage": int(raw_report.get("resolution_percentage", 100)),
-        "samples": int(raw_report.get("samples", 0)),
+        "resolution_x": resolution_x,
+        "resolution_y": resolution_y,
+        "resolution_percentage": resolution_percentage,
+        "samples": samples,
         "file_format": raw_format,
         "effective_output_format": effective_output_format,
         "output_format_overridden": output_format_overridden,
@@ -271,22 +372,28 @@ def _run_blender_inspect_sync(
     blend_path: Path,
     timeout_seconds: int,
     inspect_script_path: Path = INSPECT_SCRIPT_PATH,
+    memory_limit_mb: int | None = 2048,
 ) -> dict[str, Any]:
     cmd = build_inspect_command(
         blender_executable=blender_executable,
         blend_path=blend_path,
         inspect_script_path=inspect_script_path,
     )
-    logger.info("Running headless Blender inspection: %s", cmd)
+    logger.info("Running sanitized headless Blender inspection: %s", cmd)
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "env": build_sanitized_inspect_env(),
+    }
+    limiter = _build_posix_memory_limiter(memory_limit_mb)
+    if limiter is not None:
+        popen_kwargs["preexec_fn"] = limiter
+
     try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        proc = subprocess.Popen(cmd, **popen_kwargs)
     except FileNotFoundError as exc:
         raise InspectionExecutionError(
             f"Executável do Blender não encontrado em '{blender_executable}'. "
@@ -323,12 +430,17 @@ async def run_blender_inspection(
     blend_path: Path,
     timeout_seconds: int = 30,
     inspect_script_path: Path = INSPECT_SCRIPT_PATH,
+    max_concurrency: int = 2,
+    memory_limit_mb: int | None = 2048,
 ) -> dict[str, Any]:
-    """Run Blender headless inspection off the event loop with strict timeout."""
-    return await asyncio.to_thread(
-        _run_blender_inspect_sync,
-        blender_executable=blender_executable,
-        blend_path=blend_path,
-        timeout_seconds=timeout_seconds,
-        inspect_script_path=inspect_script_path,
-    )
+    """Run sanitized Blender inspection off the event loop with concurrency & memory caps."""
+    sem = _get_inspect_semaphore(max_concurrency)
+    async with sem:
+        return await asyncio.to_thread(
+            _run_blender_inspect_sync,
+            blender_executable=blender_executable,
+            blend_path=blend_path,
+            timeout_seconds=timeout_seconds,
+            inspect_script_path=inspect_script_path,
+            memory_limit_mb=memory_limit_mb,
+        )

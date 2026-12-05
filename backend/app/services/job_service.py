@@ -1,17 +1,18 @@
 import logging
-import tempfile
+import math
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.exceptions import (
     DomainError,
     FileValidationError,
+    InvalidStateTransitionError,
     JobNotFoundError,
     UnauthorizedJobAccessError,
 )
@@ -24,6 +25,8 @@ from app.core.security import (
 )
 from app.db.models import FrameStatus, JobFrame, JobStatus, RenderJob
 from app.db.repositories import FrameRepository, JobRepository
+from app.providers.inspect.base import InspectionProvider
+from app.providers.inspect.local import LocalInspectionProvider
 from app.providers.render.base import RenderProvider, WorkerFrameSpec, WorkerRenderPayload
 from app.providers.render.local import LocalRenderProvider
 from app.providers.storage.base import PresignedUrl, StorageProvider
@@ -68,9 +71,29 @@ _FORMAT_EXTENSIONS: dict[str, str] = {
     "WEBP": ".webp",
 }
 
+_PROVIDER_PACKAGING_BUFFER_SEC = 120.0
+_PRESIGNED_URL_SAFETY_BUFFER_SEC = 900
+
 
 def _ext_for_format(fmt: str) -> str:
     return _FORMAT_EXTENSIONS.get(fmt.upper(), ".png")
+
+
+def validate_job_scoped_storage_key(job_id: uuid.UUID, key: str | None) -> str | None:
+    """Ensure worker-supplied storage keys stay strictly inside jobs/{job_id}/."""
+    if key is None:
+        return None
+    cleaned = key.strip()
+    if not cleaned:
+        return None
+    if "\\" in cleaned or "\x00" in cleaned or ".." in cleaned.split("/"):
+        raise DomainError("Chave de armazenamento inválida reportada pelo worker.")
+    expected_prefix = f"jobs/{job_id}/"
+    if not cleaned.startswith(expected_prefix):
+        raise DomainError(
+            "Chave de armazenamento fora do escopo do job rejeitada por segurança."
+        )
+    return cleaned
 
 
 class JobService:
@@ -81,16 +104,29 @@ class JobService:
         storage: StorageProvider,
         settings: Settings,
         render_provider: RenderProvider | None = None,
-        inspect_runner: InspectRunner = run_blender_inspection,
+        inspect_runner: InspectRunner | None = None,
+        inspection_provider: InspectionProvider | None = None,
     ) -> None:
         self.session = session
         self.storage = storage
         self.settings = settings
         self.render_provider = render_provider or LocalRenderProvider(settings)
-        self.inspect_runner = inspect_runner
+        if inspection_provider is not None:
+            self.inspection_provider = inspection_provider
+        elif inspect_runner is not None:
+            self.inspection_provider = LocalInspectionProvider(
+                settings, inspect_runner=inspect_runner
+            )
+        else:
+            self.inspection_provider = LocalInspectionProvider(
+                settings, inspect_runner=run_blender_inspection
+            )
         self.jobs = JobRepository(session)
         self.frames = FrameRepository(session)
         self.rate_limiter = PreviewRateLimitService(session, settings)
+
+    def _renewed_expiration(self) -> datetime:
+        return datetime.now(UTC) + timedelta(hours=self.settings.job_expiration_hours)
 
     async def create_job(
         self,
@@ -106,15 +142,17 @@ class JobService:
             max_size_bytes=self.settings.max_upload_size_bytes,
         )
 
-        job_id = uuid.uuid4()
-        raw_access_token = generate_access_token()
-        r2_input_key = f"jobs/{job_id}/input.blend"
-        expires_at = datetime.now(UTC) + timedelta(hours=self.settings.job_expiration_hours)
         ip_hash = (
             hash_client_ip(client_ip, self.settings.secret_key)
             if client_ip
             else None
         )
+        await self.rate_limiter.check_create_job_allowed(client_ip_hash=ip_hash)
+
+        job_id = uuid.uuid4()
+        raw_access_token = generate_access_token()
+        r2_input_key = f"jobs/{job_id}/input.blend"
+        expires_at = self._renewed_expiration()
 
         job = RenderJob(
             id=job_id,
@@ -130,9 +168,11 @@ class JobService:
         await self.jobs.create(job)
         await self.session.commit()
 
+        # Bind signed PUT URL to the declared file size to prevent oversized uploads
         presigned = await self.storage.generate_presigned_upload_url(
             r2_input_key,
             content_type="application/octet-stream",
+            content_length=file_size_bytes,
         )
         logger.info("Created render job %s for %s", job.id, job.customer_email)
         return job, raw_access_token, presigned
@@ -184,9 +224,25 @@ class JobService:
             logger.warning("Rejected invalid upload for job %s: %s", job.id, exc)
             raise
 
-        job.file_size_bytes = actual_size
-        transition_job(job, JobStatus.UPLOADED)
+        claimed = await self.jobs.claim_transition(
+            job_id=job.id,
+            from_status=JobStatus.CREATED,
+            to_status=JobStatus.UPLOADED,
+            extra_values={
+                "file_size_bytes": actual_size,
+                "updated_at": datetime.now(UTC),
+            },
+        )
+        if not claimed:
+            await self.session.rollback()
+            fresh = await self.jobs.get_by_id(job.id)
+            raise InvalidStateTransitionError(
+                current_status=fresh.status if fresh else job.status,
+                target_status=JobStatus.UPLOADED.value,
+                job_id=str(job.id),
+            )
         await self.session.commit()
+        await self.session.refresh(job)
         logger.info(
             "Confirmed .blend upload for job %s (%s bytes, compression=%s)",
             job.id,
@@ -204,19 +260,30 @@ class JobService:
         if not job.r2_input_key:
             raise FileValidationError("Arquivo de entrada não configurado para este job.")
 
-        transition_job(job, JobStatus.INSPECTING)
+        validate_transition(job.status, JobStatus.INSPECTING, job_id=str(job.id))
+        claimed = await self.jobs.claim_transition(
+            job_id=job.id,
+            from_status=JobStatus.UPLOADED,
+            to_status=JobStatus.INSPECTING,
+            extra_values={"updated_at": datetime.now(UTC)},
+        )
+        if not claimed:
+            await self.session.rollback()
+            fresh = await self.jobs.get_by_id(job.id)
+            raise InvalidStateTransitionError(
+                current_status=fresh.status if fresh else job.status,
+                target_status=JobStatus.INSPECTING.value,
+                job_id=str(job.id),
+            )
         await self.session.commit()
+        await self.session.refresh(job)
 
         try:
-            with tempfile.TemporaryDirectory(prefix=f"rf_inspect_{job.id}_") as tmp_dir:
-                local_blend = Path(tmp_dir) / "input.blend"
-                await self.storage.download_to_path(job.r2_input_key, local_blend)
-
-                raw_report = await self.inspect_runner(
-                    blender_executable=self.settings.blender_executable,
-                    blend_path=local_blend,
-                    timeout_seconds=self.settings.inspect_timeout_seconds,
-                )
+            raw_report = await self.inspection_provider.inspect_blend(
+                job_id=str(job.id),
+                blend_key=job.r2_input_key,
+                storage=self.storage,
+            )
         except InspectionExecutionError as exc:
             transition_job(job, JobStatus.FAILED, error_message=str(exc))
             await self.session.commit()
@@ -232,6 +299,10 @@ class JobService:
         evaluation = evaluate_inspection_report(
             raw_report,
             worker_blender_version=self.settings.modal_blender_version,
+            max_frames=self.settings.max_frames,
+            max_resolution_width=self.settings.max_resolution_width,
+            max_resolution_height=self.settings.max_resolution_height,
+            max_samples=self.settings.max_samples,
         )
         job.inspection_json = evaluation.normalized_report
         job.frame_start = evaluation.normalized_report["frame_start"]
@@ -255,7 +326,7 @@ class JobService:
         *,
         client_ip: str | None = None,
     ) -> RenderJob:
-        """Validate rate limit, seed JobFrame rows, and dispatch isolated preview worker."""
+        """Atomically claim INSPECTED -> PREVIEWING, enforce limits, seed frames, and dispatch."""
         job = await self.get_authorized_job(job_id, access_token, with_relations=True)
         validate_transition(job.status, JobStatus.PREVIEWING, job_id=str(job.id))
 
@@ -267,8 +338,6 @@ class JobService:
             if client_ip
             else job.client_ip_hash
         )
-        if ip_hash and not job.client_ip_hash:
-            job.client_ip_hash = ip_hash
 
         await self.rate_limiter.check_allowed(
             customer_email=job.customer_email,
@@ -283,9 +352,39 @@ class JobService:
         effective_format = str(inspection.get("effective_output_format", "PNG")).upper()
         is_still = total_frames == 1
 
+        if self.settings.max_frames > 0 and total_frames > self.settings.max_frames:
+            raise DomainError(
+                f"A cena excede o limite máximo de {self.settings.max_frames} frames por job."
+            )
+
         all_frames = list_all_frame_numbers(frame_start, frame_end, frame_step)
         sample_frames = select_sample_frames(frame_start, frame_end, frame_step)
         sample_set = set(sample_frames)
+
+        now = datetime.now(UTC)
+        extra_claim: dict[str, Any] = {
+            "sample_frames_json": sample_frames,
+            "preview_requested_at": now,
+            "provider_name": self.render_provider.provider_name,
+            "updated_at": now,
+        }
+        if ip_hash and not job.client_ip_hash:
+            extra_claim["client_ip_hash"] = ip_hash
+
+        claimed = await self.jobs.claim_transition(
+            job_id=job.id,
+            from_status=JobStatus.INSPECTED,
+            to_status=JobStatus.PREVIEWING,
+            extra_values=extra_claim,
+        )
+        if not claimed:
+            await self.session.rollback()
+            fresh = await self.jobs.get_by_id(job.id)
+            raise InvalidStateTransitionError(
+                current_status=fresh.status if fresh else job.status,
+                target_status=JobStatus.PREVIEWING.value,
+                job_id=str(job.id),
+            )
 
         existing_numbers = {f.frame_number for f in job.frames}
         for frame_num in all_frames:
@@ -299,11 +398,8 @@ class JobService:
                     )
                 )
 
-        job.sample_frames_json = sample_frames
-        job.preview_requested_at = datetime.now(UTC)
-        job.provider_name = self.render_provider.provider_name
-        transition_job(job, JobStatus.PREVIEWING)
         await self.session.commit()
+        await self.session.refresh(job)
 
         payload = await self._build_preview_payload(
             job=job,
@@ -328,7 +424,11 @@ class JobService:
         return job
 
     async def dispatch_full_render(self, job: RenderJob) -> RenderJob:
-        """Transition PAID -> QUEUED and dispatch full render reusing already-RENDERED frames."""
+        """Atomically claim PAID -> QUEUED and dispatch full render reusing RENDERED frames.
+
+        If provider dispatch fails transiently, rolls back status to PAID so the
+        periodic ReconcileService can retry dispatch or issue an automatic refund.
+        """
         validate_transition(job.status, JobStatus.QUEUED, job_id=str(job.id))
         if not job.r2_input_key or not job.inspection_json or not job.max_budget_sec:
             raise DomainError("Job sem orçamento ou inspeção válidos para renderização completa.")
@@ -343,29 +443,60 @@ class JobService:
         total_frames = int(job.inspection_json.get("total_frames", len(job_frames)))
         is_still = total_frames == 1
 
-        job.provider_name = self.render_provider.provider_name
-        transition_job(job, JobStatus.QUEUED)
-        await self.session.commit()
-
-        payload = await self._build_full_render_payload(
-            job=job,
-            job_frames=job_frames,
-            effective_format=effective_format,
-            is_still_image=is_still,
+        claimed = await self.jobs.claim_transition(
+            job_id=job.id,
+            from_status=JobStatus.PAID,
+            to_status=JobStatus.QUEUED,
+            extra_values={
+                "provider_name": self.render_provider.provider_name,
+                "updated_at": datetime.now(UTC),
+            },
         )
+        if not claimed:
+            await self.session.rollback()
+            fresh = await self.jobs.get_by_id(job.id)
+            raise InvalidStateTransitionError(
+                current_status=fresh.status if fresh else job.status,
+                target_status=JobStatus.QUEUED.value,
+                job_id=str(job.id),
+            )
+        await self.session.commit()
+        await self.session.refresh(job)
+        job_frames = await self.frames.list_by_job(job.id)
+
         try:
+            payload = await self._build_full_render_payload(
+                job=job,
+                job_frames=job_frames,
+                effective_format=effective_format,
+                is_still_image=is_still,
+            )
             provider_job_id = await self.render_provider.submit_render(payload)
         except Exception as exc:
-            transition_job(
-                job,
-                JobStatus.FAILED,
-                error_message="Falha ao enfileirar o render completo no provedor de GPU.",
+            # Revert QUEUED -> PAID so the customer's paid job is recovered by ReconcileService
+            # (retried or automatically refunded) instead of being lost in FAILED.
+            await self.session.execute(
+                update(RenderJob)
+                .where(RenderJob.id == job.id)
+                .where(RenderJob.status == JobStatus.QUEUED.value)
+                .values(
+                    status=JobStatus.PAID.value,
+                    error_message=(
+                        "Falha temporária ao despachar para GPU; reenfileiramento pendente."
+                    ),
+                    updated_at=datetime.now(UTC),
+                )
             )
             await self.session.commit()
-            logger.exception("Failed to submit full render for job %s", job.id)
+            await self.session.refresh(job)
+            logger.exception(
+                "Failed to submit full render for paid job %s; reverted to PAID",
+                job.id,
+            )
             raise DomainError("Falha ao iniciar renderização completa.") from exc
 
         job.provider_job_id = provider_job_id
+        job.error_message = None
         await self.session.commit()
         return job
 
@@ -378,7 +509,14 @@ class JobService:
         is_still_image: bool,
     ) -> WorkerRenderPayload:
         assert job.r2_input_key is not None
-        blend_dl = await self.storage.generate_presigned_download_url(job.r2_input_key)
+        required_ttl = max(
+            self.settings.presigned_url_expires_seconds,
+            int(self.settings.preview_timeout_seconds) + _PRESIGNED_URL_SAFETY_BUFFER_SEC,
+        )
+        blend_dl = await self.storage.generate_presigned_download_url(
+            job.r2_input_key,
+            expires_in_seconds=required_ttl,
+        )
         ext = _ext_for_format(effective_format)
 
         frame_specs: list[WorkerFrameSpec] = []
@@ -387,7 +525,10 @@ class JobService:
                 None if is_still_image else f"jobs/{job.id}/frames/frame_{frame_num:06d}{ext}"
             )
             clean_upload = (
-                await self.storage.generate_presigned_upload_url(clean_key)
+                await self.storage.generate_presigned_upload_url(
+                    clean_key,
+                    expires_in_seconds=required_ttl,
+                )
                 if clean_key
                 else None
             )
@@ -395,6 +536,7 @@ class JobService:
             wm_upload = await self.storage.generate_presigned_upload_url(
                 wm_key,
                 content_type="image/jpeg",
+                expires_in_seconds=required_ttl,
             )
             frame_specs.append(
                 WorkerFrameSpec(
@@ -407,12 +549,14 @@ class JobService:
                 )
             )
 
+        cb_ttl = max(self.settings.worker_callback_ttl_seconds, required_ttl)
         cb_token = create_worker_callback_token(
             job.id,
             self.settings.secret_key,
-            ttl_seconds=self.settings.worker_callback_ttl_seconds,
+            ttl_seconds=cb_ttl,
         )
         cb_base = f"{self.settings.app_base_url.rstrip('/')}/api/v1/internal/jobs/{job.id}"
+        provider_caps = self.render_provider.capabilities()
 
         return WorkerRenderPayload(
             job_id=str(job.id),
@@ -428,6 +572,8 @@ class JobService:
             callback_base_url=cb_base,
             callback_token=cb_token,
             frames=frame_specs,
+            strict_gpu=provider_caps.strict_gpu,
+            max_output_zip_bytes=self.settings.max_output_zip_bytes,
         )
 
     async def _build_full_render_payload(
@@ -440,13 +586,23 @@ class JobService:
     ) -> WorkerRenderPayload:
         assert job.r2_input_key is not None
         assert job.max_budget_sec is not None
-        blend_dl = await self.storage.generate_presigned_download_url(job.r2_input_key)
+        required_ttl = max(
+            self.settings.presigned_url_expires_seconds,
+            int(math.ceil(job.max_budget_sec)) + _PRESIGNED_URL_SAFETY_BUFFER_SEC,
+        )
+        blend_dl = await self.storage.generate_presigned_download_url(
+            job.r2_input_key,
+            expires_in_seconds=required_ttl,
+        )
         ext = _ext_for_format(effective_format)
 
         frame_specs: list[WorkerFrameSpec] = []
         for frame in job_frames:
             if frame.status == FrameStatus.RENDERED.value and frame.r2_clean_key:
-                clean_dl = await self.storage.generate_presigned_download_url(frame.r2_clean_key)
+                clean_dl = await self.storage.generate_presigned_download_url(
+                    frame.r2_clean_key,
+                    expires_in_seconds=required_ttl,
+                )
                 frame_specs.append(
                     WorkerFrameSpec(
                         frame_number=frame.frame_number,
@@ -457,7 +613,10 @@ class JobService:
                 )
             else:
                 clean_key = f"jobs/{job.id}/frames/frame_{frame.frame_number:06d}{ext}"
-                clean_upload = await self.storage.generate_presigned_upload_url(clean_key)
+                clean_upload = await self.storage.generate_presigned_upload_url(
+                    clean_key,
+                    expires_in_seconds=required_ttl,
+                )
                 frame_specs.append(
                     WorkerFrameSpec(
                         frame_number=frame.frame_number,
@@ -471,13 +630,16 @@ class JobService:
         zip_upload = await self.storage.generate_presigned_upload_url(
             zip_key,
             content_type="application/zip",
+            expires_in_seconds=required_ttl,
         )
+        cb_ttl = max(self.settings.worker_callback_ttl_seconds, required_ttl)
         cb_token = create_worker_callback_token(
             job.id,
             self.settings.secret_key,
-            ttl_seconds=self.settings.worker_callback_ttl_seconds,
+            ttl_seconds=cb_ttl,
         )
         cb_base = f"{self.settings.app_base_url.rstrip('/')}/api/v1/internal/jobs/{job.id}"
+        provider_caps = self.render_provider.capabilities()
 
         return WorkerRenderPayload(
             job_id=str(job.id),
@@ -495,6 +657,8 @@ class JobService:
             frames=frame_specs,
             output_zip_key=zip_key,
             output_zip_upload_url=zip_upload.url,
+            strict_gpu=provider_caps.strict_gpu,
+            max_output_zip_bytes=self.settings.max_output_zip_bytes,
         )
 
     async def handle_worker_frame_callback(
@@ -507,13 +671,23 @@ class JobService:
         if job is None:
             raise JobNotFoundError("Job de renderização não encontrado.")
 
+        # Validate frame belongs to this job's seeded frame set (reject arbitrary numbers)
+        existing_frame = await self.frames.get_by_job_and_number(job.id, frame_number)
+        if existing_frame is None:
+            raise DomainError(
+                f"Frame {frame_number} não pertence ao intervalo planejado deste job."
+            )
+
+        clean_key = validate_job_scoped_storage_key(job.id, payload.r2_clean_key)
+        wm_key = validate_job_scoped_storage_key(job.id, payload.r2_watermarked_key)
+
         frame = await self.frames.upsert_frame(
             job_id=job.id,
             frame_number=frame_number,
             status=payload.status,
             is_sample=payload.is_sample,
-            r2_clean_key=payload.r2_clean_key,
-            r2_watermarked_key=payload.r2_watermarked_key,
+            r2_clean_key=clean_key,
+            r2_watermarked_key=wm_key,
             pure_render_sec=payload.pure_render_sec,
         )
         await self.session.commit()
@@ -542,6 +716,8 @@ class JobService:
         if job is None:
             raise JobNotFoundError("Job de renderização não encontrado.")
 
+        output_zip_key = validate_job_scoped_storage_key(job.id, payload.output_zip_key)
+
         if payload.mode == "preview":
             if payload.outcome == "COMPLETED":
                 inspection = job.inspection_json or {}
@@ -552,7 +728,7 @@ class JobService:
                     for f in job.frames
                     if f.is_sample and f.status == FrameStatus.RENDERED.value
                 )
-                sample_times = payload.pure_render_sec_list or [
+                sample_times = [float(s) for s in payload.pure_render_sec_list] or [
                     f.pure_render_sec
                     for f in job.frames
                     if f.is_sample and f.pure_render_sec is not None
@@ -566,17 +742,39 @@ class JobService:
                     await self.session.commit()
                     return job
 
+                provider_caps = self.render_provider.capabilities()
                 quote = calculate_price_quote(
                     total_frames=total_frames,
                     sample_pure_render_secs=sample_times,
+                    sample_overhead_secs=[float(o) for o in payload.per_frame_overhead_sec_list],
                     rendered_reusable_frames=rendered_samples,
                     is_still_image=is_still,
                     settings=self.settings,
+                    provider_hourly_usd=provider_caps.hourly_usd,
                 )
                 job.pure_render_sec_per_frame = quote.pure_render_sec_per_frame
                 job.estimated_total_gpu_sec = quote.estimated_total_gpu_sec
                 job.quoted_price_cents = quote.quoted_price_cents
                 job.max_budget_sec = quote.max_budget_sec
+
+                # Reject jobs whose budget exceeds the provider's hard execution timeout
+                max_allowed_budget = max(
+                    60.0, float(provider_caps.max_timeout_sec) - _PROVIDER_PACKAGING_BUFFER_SEC
+                )
+                if quote.max_budget_sec > max_allowed_budget:
+                    max_minutes = int(max_allowed_budget // 60)
+                    transition_job(
+                        job,
+                        JobStatus.FAILED,
+                        error_message=(
+                            f"O tempo estimado de renderização excede o limite máximo de "
+                            f"{max_minutes} minutos por job do provedor atual. "
+                            "Reduza o intervalo de frames ou as amostras e envie novamente."
+                        ),
+                    )
+                    await self.session.commit()
+                    return job
+
                 transition_job(job, JobStatus.AWAITING_PAYMENT)
             else:
                 transition_job(
@@ -591,11 +789,15 @@ class JobService:
                     transition_job(job, JobStatus.RENDERING)
                 if job.status == JobStatus.RENDERING.value:
                     transition_job(job, JobStatus.PACKAGING)
-                job.r2_output_key = payload.output_zip_key
+                job.r2_output_key = output_zip_key
+                job.expires_at = self._renewed_expiration()
                 transition_job(job, JobStatus.DONE)
             elif payload.outcome == "PAUSED_BUDGET_CAP":
                 if job.status == JobStatus.QUEUED.value:
                     transition_job(job, JobStatus.RENDERING)
+                if output_zip_key:
+                    job.r2_output_key = output_zip_key
+                job.expires_at = self._renewed_expiration()
                 transition_job(
                     job,
                     JobStatus.PAUSED_BUDGET_CAP,

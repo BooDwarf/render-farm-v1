@@ -11,6 +11,7 @@ class CreateJobRequest(BaseModel):
     customer_email: str = Field(..., min_length=5, max_length=320)
     original_filename: str = Field(..., min_length=1, max_length=255)
     file_size_bytes: int = Field(..., gt=0)
+    cf_turnstile_token: str | None = None
 
     @field_validator("customer_email")
     @classmethod

@@ -21,8 +21,9 @@ class StorageProvider(ABC):
         *,
         content_type: str = "application/octet-stream",
         expires_in_seconds: int | None = None,
+        content_length: int | None = None,
     ) -> PresignedUrl:
-        """Generate a presigned PUT URL for direct upload."""
+        """Generate a presigned PUT URL for direct upload (optionally bound to content_length)."""
 
     @abstractmethod
     async def generate_presigned_download_url(
@@ -63,3 +64,8 @@ class StorageProvider(ABC):
     @abstractmethod
     async def delete_objects(self, object_keys: list[str]) -> int:
         """Delete multiple objects and return how many keys were requested/deleted."""
+
+    async def delete_prefix(self, prefix: str) -> int:
+        """Delete every object under a key prefix (e.g. 'jobs/<id>/') to prevent orphans."""
+        del prefix
+        return 0

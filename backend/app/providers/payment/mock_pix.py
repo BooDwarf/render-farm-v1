@@ -15,6 +15,7 @@ from app.providers.payment.base import (
     ParsedWebhookEvent,
     PaymentGateway,
     PixChargeResult,
+    PixRefundResult,
     PixStatusResult,
 )
 
@@ -63,8 +64,9 @@ class MockPixGateway(PaymentGateway):
 
     gateway_name = "mock"
 
-    # Class-level store so multiple FastAPI requests share mock payment state in dev
+    # Class-level stores so multiple FastAPI requests share mock payment state in dev
     _statuses: dict[str, tuple[str, datetime | None]] = {}
+    _refunds: dict[str, list[dict[str, Any]]] = {}
 
     def __init__(self, settings: Settings) -> None:
         self._secret_key = settings.secret_key
@@ -72,6 +74,7 @@ class MockPixGateway(PaymentGateway):
     @classmethod
     def reset_store(cls) -> None:
         cls._statuses.clear()
+        cls._refunds.clear()
 
     @classmethod
     def mark_approved(cls, external_payment_id: str, paid_at: datetime | None = None) -> None:
@@ -86,6 +89,10 @@ class MockPixGateway(PaymentGateway):
         paid_at = datetime.now(UTC) if status_val == PaymentStatus.APPROVED.value else None
         cls._statuses[external_payment_id] = (status_val, paid_at)
 
+    @classmethod
+    def get_refunds(cls, external_payment_id: str) -> list[dict[str, Any]]:
+        return list(cls._refunds.get(external_payment_id, []))
+
     async def create_pix_charge(
         self,
         *,
@@ -94,6 +101,7 @@ class MockPixGateway(PaymentGateway):
         payer_email: str,
         description: str,
         idempotency_key: str,
+        expires_at: datetime | None = None,
     ) -> PixChargeResult:
         del payer_email, description, idempotency_key
         external_id = f"mock_pix_{uuid.uuid4().hex[:16]}"
@@ -111,7 +119,12 @@ class MockPixGateway(PaymentGateway):
             status=PaymentStatus.PENDING.value,
             pix_qr_code=qr_b64,
             pix_copy_paste=copy_paste,
-            raw_payload={"id": external_id, "amount_cents": amount_cents, "mode": "mock"},
+            raw_payload={
+                "id": external_id,
+                "amount_cents": amount_cents,
+                "mode": "mock",
+                "expires_at": expires_at.isoformat() if expires_at else None,
+            },
         )
 
     async def get_payment_status(self, external_payment_id: str) -> PixStatusResult:
@@ -124,6 +137,29 @@ class MockPixGateway(PaymentGateway):
             status=status,
             paid_at=paid_at,
             raw_payload={"id": external_payment_id, "status": status, "mode": "mock"},
+        )
+
+    async def refund_payment(
+        self,
+        external_payment_id: str,
+        *,
+        amount_cents: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> PixRefundResult:
+        refund_id = f"mock_ref_{uuid.uuid4().hex[:12]}"
+        self._statuses[external_payment_id] = (PaymentStatus.REFUNDED.value, None)
+        record = {
+            "refund_id": refund_id,
+            "external_payment_id": external_payment_id,
+            "amount_cents": amount_cents,
+            "idempotency_key": idempotency_key,
+        }
+        self._refunds.setdefault(external_payment_id, []).append(record)
+        return PixRefundResult(
+            external_payment_id=external_payment_id,
+            refund_id=refund_id,
+            status=PaymentStatus.REFUNDED.value,
+            raw_payload=record,
         )
 
     def sign_payload(self, raw_body: bytes) -> str:

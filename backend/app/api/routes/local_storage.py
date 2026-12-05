@@ -18,6 +18,7 @@ def _ensure_local_mode_and_signature(
     object_key: str,
     exp: int,
     sig: str,
+    content_length: int | None = None,
 ) -> Path:
     if settings.storage_provider != "local":
         raise HTTPException(status_code=404, detail="Local storage endpoint is disabled.")
@@ -29,6 +30,7 @@ def _ensure_local_mode_and_signature(
         expires_at=exp,
         signature=sig,
         secret_key=settings.secret_key,
+        content_length=content_length,
     ):
         raise HTTPException(
             status_code=403,
@@ -49,6 +51,7 @@ async def upload_local_object(
     settings: SettingsDep,
     exp: int = Query(...),
     sig: str = Query(...),
+    cl: int | None = Query(default=None),
 ) -> Response:
     dest_path = _ensure_local_mode_and_signature(
         settings=settings,
@@ -56,12 +59,17 @@ async def upload_local_object(
         object_key=object_key,
         exp=exp,
         sig=sig,
+        content_length=cl,
     )
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest_path.with_suffix(dest_path.suffix + ".uploading")
 
     total_written = 0
-    max_bytes = settings.max_upload_size_bytes
+    max_bytes = (
+        min(settings.max_upload_size_bytes, cl)
+        if cl is not None
+        else settings.max_upload_size_bytes
+    )
     try:
         with tmp_path.open("wb") as fh:
             async for chunk in request.stream():
@@ -69,9 +77,14 @@ async def upload_local_object(
                 if total_written > max_bytes:
                     raise HTTPException(
                         status_code=413,
-                        detail="O arquivo excede o limite máximo permitido de 1 GB.",
+                        detail="O arquivo excede o tamanho assinado ou o limite máximo permitido.",
                     )
                 fh.write(chunk)
+        if cl is not None and total_written != cl:
+            raise HTTPException(
+                status_code=400,
+                detail="O tamanho enviado não corresponde ao Content-Length assinado na URL.",
+            )
         tmp_path.replace(dest_path)
     except Exception:
         if tmp_path.exists():
