@@ -41,13 +41,21 @@ class LocalStorageProvider(StorageProvider):
         object_key: str,
         expires_in_seconds: int,
         download_filename: str | None = None,
+        content_length: int | None = None,
     ) -> str:
         normalized_key = object_key.replace("\\", "/").lstrip("/")
-        # Validate key before signing
         self.resolve_safe_path(normalized_key)
         expires_at = int(time.time()) + expires_in_seconds
-        sig = sign_local_storage_request(method, normalized_key, expires_at, self._secret_key)
+        sig = sign_local_storage_request(
+            method,
+            normalized_key,
+            expires_at,
+            self._secret_key,
+            content_length=content_length,
+        )
         query: dict[str, str | int] = {"exp": expires_at, "sig": sig}
+        if content_length is not None:
+            query["cl"] = int(content_length)
         if download_filename:
             query["filename"] = download_filename
         encoded_key = quote(normalized_key, safe="/")
@@ -59,9 +67,15 @@ class LocalStorageProvider(StorageProvider):
         *,
         content_type: str = "application/octet-stream",
         expires_in_seconds: int | None = None,
+        content_length: int | None = None,
     ) -> PresignedUrl:
         ttl = expires_in_seconds or self._default_expires
-        url = self._build_signed_url("PUT", object_key, ttl)
+        url = self._build_signed_url(
+            "PUT",
+            object_key,
+            ttl,
+            content_length=content_length,
+        )
         return PresignedUrl(
             url=url,
             method="PUT",
@@ -137,3 +151,23 @@ class LocalStorageProvider(StorageProvider):
                 await asyncio.to_thread(path.unlink, True)
                 deleted += 1
         return deleted
+
+    async def delete_prefix(self, prefix: str) -> int:
+        """Delete all files under a local prefix directory (e.g. 'jobs/<id>/')."""
+        cleaned = prefix.replace("\\", "/").strip("/")
+        if not cleaned or ".." in cleaned.split("/"):
+            raise ValueError(f"Invalid storage prefix: {prefix!r}")
+        target_dir = self.resolve_safe_path(cleaned)
+        if not target_dir.exists():
+            return 0
+
+        def _purge_tree() -> int:
+            if target_dir.is_file():
+                target_dir.unlink(missing_ok=True)
+                return 1
+            files = [p for p in target_dir.rglob("*") if p.is_file()]
+            count = len(files)
+            shutil.rmtree(target_dir, ignore_errors=True)
+            return count
+
+        return await asyncio.to_thread(_purge_tree)

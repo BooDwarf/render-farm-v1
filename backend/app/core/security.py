@@ -82,9 +82,13 @@ def sign_local_storage_request(
     object_key: str,
     expires_at: int,
     secret_key: str,
+    *,
+    content_length: int | None = None,
 ) -> str:
     """Create an HMAC-SHA256 signature for local dev presigned URLs."""
     canonical = f"{method.upper()}:{object_key}:{expires_at}"
+    if content_length is not None:
+        canonical = f"{canonical}:cl={int(content_length)}"
     return hmac.new(
         secret_key.encode("utf-8"),
         canonical.encode("utf-8"),
@@ -99,10 +103,18 @@ def verify_local_storage_request(
     signature: str,
     secret_key: str,
     now_ts: int | None = None,
+    *,
+    content_length: int | None = None,
 ) -> bool:
     """Verify an HMAC-signed local dev presigned URL."""
     current_ts = int(time.time()) if now_ts is None else now_ts
     if current_ts > expires_at:
         return False
-    expected_sig = sign_local_storage_request(method, object_key, expires_at, secret_key)
+    expected_sig = sign_local_storage_request(
+        method,
+        object_key,
+        expires_at,
+        secret_key,
+        content_length=content_length,
+    )
     return hmac.compare_digest(signature, expected_sig)

@@ -3,7 +3,14 @@ from uuid import UUID
 
 from fastapi import APIRouter, Request
 
-from app.api.deps import JobAccessTokenDep, JobServiceDep, PaymentServiceDep, StorageDep
+from app.api.deps import (
+    JobAccessTokenDep,
+    JobServiceDep,
+    PaymentServiceDep,
+    SettingsDep,
+    StorageDep,
+)
+from app.core.config import Settings
 from app.schemas.job import (
     ConfirmUploadResponse,
     CreateJobRequest,
@@ -16,19 +23,33 @@ from app.schemas.job import (
 )
 from app.schemas.payment import PaymentSyncResponse, PixPaymentResponse
 from app.services.payment_service import should_auto_poll_payment
+from app.services.rate_limit_service import verify_turnstile_token
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
 
-def _extract_client_ip(request: Request) -> str | None:
+def extract_client_ip(request: Request, settings: Settings) -> str | None:
+    """Extract client IP safely; only trust X-Forwarded-For when behind a configured proxy."""
+    peer_ip = request.client.host if request.client else None
+    if not settings.trust_proxy_headers:
+        return peer_ip
+
+    trusted_proxies = settings.trusted_proxy_ips_set
+    if trusted_proxies and (not peer_ip or peer_ip not in trusted_proxies):
+        return peer_ip
+
     forwarded = request.headers.get("x-forwarded-for")
     if forwarded:
-        return forwarded.split(",")[0].strip()
-    if request.client:
-        return request.client.host
-    return None
+        hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
+        if hops:
+            # Walk backwards to pick the rightmost hop not belonging to our own trusted proxies
+            for hop in reversed(hops):
+                if hop not in trusted_proxies:
+                    return hop
+            return hops[0]
+    return peer_ip
 
 
 @router.post("", response_model=CreateJobResponse, status_code=201)
@@ -36,12 +57,19 @@ async def create_job(
     payload: CreateJobRequest,
     request: Request,
     service: JobServiceDep,
+    settings: SettingsDep,
 ) -> CreateJobResponse:
+    client_ip = extract_client_ip(request, settings)
+    await verify_turnstile_token(
+        token=payload.cf_turnstile_token,
+        remote_ip=client_ip,
+        settings=settings,
+    )
     job, raw_token, presigned = await service.create_job(
         customer_email=payload.customer_email,
         original_filename=payload.original_filename,
         file_size_bytes=payload.file_size_bytes,
-        client_ip=_extract_client_ip(request),
+        client_ip=client_ip,
     )
     assert job.expires_at is not None
     return CreateJobResponse(
@@ -97,11 +125,12 @@ async def start_preview(
     request: Request,
     access_token: JobAccessTokenDep,
     service: JobServiceDep,
+    settings: SettingsDep,
 ) -> StartPreviewResponse:
     job = await service.start_preview(
         job_id,
         access_token,
-        client_ip=_extract_client_ip(request),
+        client_ip=extract_client_ip(request, settings),
     )
     return StartPreviewResponse(
         job_id=job.id,

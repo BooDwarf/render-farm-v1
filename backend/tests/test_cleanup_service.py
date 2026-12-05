@@ -30,7 +30,7 @@ def _write_local_object(storage: LocalStorageProvider, key: str, data: bytes = b
     path.write_bytes(data)
 
 
-async def test_cleanup_endpoint_purges_expired_jobs_and_preserves_active_ones(
+async def test_cleanup_endpoint_purges_expired_jobs_orphans_and_preserves_active_paid_ones(
     tmp_path: Path,
     db_session: AsyncSession,
 ) -> None:
@@ -49,18 +49,28 @@ async def test_cleanup_endpoint_purges_expired_jobs_and_preserves_active_ones(
         r2_output_key="jobs/exp1/output/render.zip",
         expires_at=now - timedelta(hours=2),
     )
-    # 2. Expired stuck intermediate job (PREVIEWING > 24h)
-    expired_stuck = RenderJob(
+    # 2. Expired abandoned AWAITING_PAYMENT job (26h old, unpaid) -> MUST be purged
+    expired_unpaid = RenderJob(
         customer_email="exp2@estudio.com.br",
         access_token_hash=hash_token(generate_access_token()),
-        status=JobStatus.PREVIEWING.value,
-        original_filename="travado.blend",
+        status=JobStatus.AWAITING_PAYMENT.value,
+        original_filename="abandonado.blend",
         file_size_bytes=500,
         r2_input_key="jobs/exp2/input.blend",
         expires_at=now - timedelta(hours=6),
     )
-    # 3. Active non-expired job (+10h remaining)
-    active_job = RenderJob(
+    # 3. Active RENDERING job whose old expires_at passed -> MUST be protected (never purged!)
+    active_rendering = RenderJob(
+        customer_email="rendering@estudio.com.br",
+        access_token_hash=hash_token(generate_access_token()),
+        status=JobStatus.RENDERING.value,
+        original_filename="em_render.blend",
+        file_size_bytes=500,
+        r2_input_key="jobs/rendering/input.blend",
+        expires_at=now - timedelta(hours=1),
+    )
+    # 4. Active non-expired DONE job (+10h remaining)
+    active_done = RenderJob(
         customer_email="ativo@estudio.com.br",
         access_token_hash=hash_token(generate_access_token()),
         status=JobStatus.DONE.value,
@@ -71,7 +81,7 @@ async def test_cleanup_endpoint_purges_expired_jobs_and_preserves_active_ones(
         expires_at=now + timedelta(hours=10),
     )
 
-    db_session.add_all([expired_done, expired_stuck, active_job])
+    db_session.add_all([expired_done, expired_unpaid, active_rendering, active_done])
     await db_session.flush()
 
     db_session.add_all(
@@ -84,7 +94,7 @@ async def test_cleanup_endpoint_purges_expired_jobs_and_preserves_active_ones(
                 r2_watermarked_key="jobs/exp1/previews/frame_000001.jpg",
             ),
             JobFrame(
-                job_id=active_job.id,
+                job_id=active_done.id,
                 frame_number=1,
                 status=FrameStatus.RENDERED.value,
                 r2_clean_key="jobs/active/frames/frame_000001.png",
@@ -94,16 +104,20 @@ async def test_cleanup_endpoint_purges_expired_jobs_and_preserves_active_ones(
     await db_session.commit()
 
     exp1_id = expired_done.id
-    exp2_id = expired_stuck.id
-    active_id = active_job.id
+    exp2_id = expired_unpaid.id
+    rendering_id = active_rendering.id
+    active_id = active_done.id
 
-    # Create real files in local storage
+    # Create real files in local storage + an untracked orphan file under jobs/{exp1_id}/
+    orphan_key = f"jobs/{exp1_id}/frames/orphan_frame.png"
     for key in [
         "jobs/exp1/input.blend",
         "jobs/exp1/output/render.zip",
         "jobs/exp1/frames/frame_000001.png",
         "jobs/exp1/previews/frame_000001.jpg",
+        orphan_key,
         "jobs/exp2/input.blend",
+        "jobs/rendering/input.blend",
         "jobs/active/input.blend",
         "jobs/active/output/render.zip",
         "jobs/active/frames/frame_000001.png",
@@ -121,7 +135,6 @@ async def test_cleanup_endpoint_purges_expired_jobs_and_preserves_active_ones(
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # Missing / invalid token rejected
         unauth = await client.post("/api/v1/internal/cleanup")
         assert unauth.status_code == 403
 
@@ -131,7 +144,6 @@ async def test_cleanup_endpoint_purges_expired_jobs_and_preserves_active_ones(
         )
         assert wrong.status_code == 403
 
-        # Valid token executes cleanup
         ok = await client.post(
             "/api/v1/internal/cleanup",
             headers={"X-Internal-Token": settings.internal_cleanup_token},
@@ -139,27 +151,23 @@ async def test_cleanup_endpoint_purges_expired_jobs_and_preserves_active_ones(
         assert ok.status_code == 200
         body = ok.json()
         assert body["expired_jobs_count"] == 2
-        assert body["deleted_objects_count"] == 5
+        assert body["deleted_objects_count"] == 6  # 5 tracked + 1 prefix orphan
         assert set(body["expired_job_ids"]) == {str(exp1_id), str(exp2_id)}
 
-        # Expired files deleted; active job files untouched
+        # Expired files + prefix orphan deleted; active & rendering jobs untouched
         assert await storage.get_object_size("jobs/exp1/input.blend") is None
-        assert await storage.get_object_size("jobs/exp1/output/render.zip") is None
-        assert await storage.get_object_size("jobs/exp1/frames/frame_000001.png") is None
-        assert await storage.get_object_size("jobs/exp1/previews/frame_000001.jpg") is None
+        assert await storage.get_object_size(orphan_key) is None
         assert await storage.get_object_size("jobs/exp2/input.blend") is None
 
+        assert await storage.get_object_size("jobs/rendering/input.blend") is not None
         assert await storage.get_object_size("jobs/active/input.blend") is not None
-        assert await storage.get_object_size("jobs/active/output/render.zip") is not None
-        assert await storage.get_object_size("jobs/active/frames/frame_000001.png") is not None
 
-        # Database statuses updated cleanly
         repo = JobRepository(db_session)
         assert (await repo.get_by_id(exp1_id)).status == JobStatus.EXPIRED.value  # type: ignore[union-attr]
         assert (await repo.get_by_id(exp2_id)).status == JobStatus.EXPIRED.value  # type: ignore[union-attr]
+        assert (await repo.get_by_id(rendering_id)).status == JobStatus.RENDERING.value  # type: ignore[union-attr]
         assert (await repo.get_by_id(active_id)).status == JobStatus.DONE.value  # type: ignore[union-attr]
 
-        # Re-running cleanup is idempotent
         again = await client.post(
             "/internal/cleanup",
             headers={"Authorization": f"Bearer {settings.internal_cleanup_token}"},

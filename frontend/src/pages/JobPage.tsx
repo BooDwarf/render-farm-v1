@@ -57,6 +57,8 @@ export function JobPage() {
   useEffect(() => {
     if (jobId && tokenFromUrl) {
       saveJobSession(jobId, tokenFromUrl);
+      // Scrub ?token= from the address bar so the access token does not stay in browser history
+      window.history.replaceState(window.history.state, "", `/jobs/${jobId}`);
     }
   }, [jobId, tokenFromUrl]);
 
@@ -240,14 +242,18 @@ export function JobPage() {
         </Button>
       ),
     };
-  } else if (job.status === "DONE" && job.output_download_url) {
+  } else if (
+    (job.status === "DONE" || job.status === "PAUSED_BUDGET_CAP") &&
+    job.output_download_url
+  ) {
+    const renderedCount = job.frames.filter((f) => f.status === "RENDERED").length || totalFrames;
     mobileBar = {
-      caption: "Pronto para baixar",
-      value: totalFrames === 1 ? "1 quadro" : `${totalFrames} quadros`,
+      caption: job.status === "DONE" ? "Pronto para baixar" : "Quadros parciais prontos",
+      value: renderedCount === 1 ? "1 quadro" : `${renderedCount} quadros`,
       action: (
         <LinkButton href={job.output_download_url} download variant="primary">
           <Download size={16} strokeWidth={1.75} />
-          Baixar quadros (.zip)
+          {job.status === "DONE" ? "Baixar quadros (.zip)" : "Baixar prontos (.zip)"}
         </LinkButton>
       ),
     };

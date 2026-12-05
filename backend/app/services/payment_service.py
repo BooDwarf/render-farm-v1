@@ -94,7 +94,10 @@ class PaymentService:
         if not job.quoted_price_cents or job.quoted_price_cents <= 0:
             raise DomainError("O orçamento deste job ainda não foi calculado.")
 
-        # Reuse active PENDING Pix charge on the same gateway for idempotent UX
+        now = datetime.now(UTC)
+        pix_ttl = timedelta(minutes=max(5, self.settings.pix_expiration_minutes))
+
+        # Reuse active non-expired PENDING Pix charge on the same gateway for idempotent UX
         existing = await self.payments.get_latest_for_job(job.id)
         if (
             existing is not None
@@ -102,14 +105,39 @@ class PaymentService:
             and existing.gateway == self.gateway.gateway_name
             and existing.amount_cents == job.quoted_price_cents
         ):
-            return existing
+            age = now - _as_utc(existing.created_at)
+            if age < pix_ttl:
+                return existing
 
+            # Charge has expired: check gateway once before rotating in case it was just paid
+            try:
+                status_result = await self.gateway.get_payment_status(existing.external_payment_id)
+                if status_result.status == PaymentStatus.APPROVED.value:
+                    await self._confirm_payment_and_dispatch(
+                        job_id=job.id,
+                        payment=existing,
+                        paid_at=status_result.paid_at,
+                    )
+                    return existing
+            except Exception:
+                logger.warning(
+                    "Could not re-check expired Pix charge %s before rotation.",
+                    existing.external_payment_id,
+                )
+
+            existing.status = PaymentStatus.EXPIRED.value
+            await self.session.flush()
+
+        # Include payment attempt counter so re-generating after expiry gets a fresh idempotency key
+        attempt = (await self.payments.count_for_job(job.id)) + 1
+        charge_expires_at = now + pix_ttl
         charge = await self.gateway.create_pix_charge(
             job_id=str(job.id),
             amount_cents=job.quoted_price_cents,
             payer_email=job.customer_email,
             description=f"Render Blender Cycles — {job.original_filename}",
-            idempotency_key=f"pix-{job.id}-{job.quoted_price_cents}",
+            idempotency_key=f"pix-{job.id}-{job.quoted_price_cents}-a{attempt}",
+            expires_at=charge_expires_at,
         )
 
         payment = Payment(
@@ -124,13 +152,42 @@ class PaymentService:
         await self.payments.create(payment)
         await self.session.commit()
         logger.info(
-            "Created Pix payment %s (%s) for job %s amount=%s cents",
+            "Created Pix payment %s (%s, attempt=%s) for job %s amount=%s cents",
             payment.id,
             payment.external_payment_id,
+            attempt,
             job.id,
             payment.amount_cents,
         )
         return payment
+
+    async def refund_payment_record(
+        self,
+        payment: Payment,
+        *,
+        reason: str,
+    ) -> bool:
+        """Issue an idempotent full refund via PaymentGateway and mark payment REFUNDED."""
+        if payment.status == PaymentStatus.REFUNDED.value:
+            return False
+        if payment.status != PaymentStatus.APPROVED.value:
+            return False
+
+        await self.gateway.refund_payment(
+            payment.external_payment_id,
+            amount_cents=payment.amount_cents,
+            idempotency_key=f"refund-{payment.id}",
+        )
+        payment.status = PaymentStatus.REFUNDED.value
+        await self.session.commit()
+        logger.warning(
+            "Automatically refunded payment %s (%s) for job %s. Reason: %s",
+            payment.id,
+            payment.external_payment_id,
+            payment.job_id,
+            reason,
+        )
+        return True
 
     async def _confirm_payment_and_dispatch(
         self,
@@ -139,17 +196,25 @@ class PaymentService:
         payment: Payment,
         paid_at: datetime | None,
     ) -> tuple[RenderJob, bool]:
-        """Atomically transition AWAITING_PAYMENT -> PAID and dispatch full render once."""
+        """Atomically transition AWAITING_PAYMENT -> PAID, renew 24h TTL, and dispatch once."""
+        now = datetime.now(UTC)
+        renewed_exp = now + timedelta(hours=self.settings.job_expiration_hours)
+
         payment.status = PaymentStatus.APPROVED.value
         if payment.paid_at is None:
-            payment.paid_at = paid_at or datetime.now(UTC)
+            payment.paid_at = paid_at or now
 
         # Atomic conditional UPDATE prevents double dispatch across webhook + sync races
+        # and renews expires_at so a job paid late is never purged mid-render.
         stmt = (
             update(RenderJob)
             .where(RenderJob.id == job_id)
             .where(RenderJob.status == JobStatus.AWAITING_PAYMENT.value)
-            .values(status=JobStatus.PAID.value, updated_at=datetime.now(UTC))
+            .values(
+                status=JobStatus.PAID.value,
+                expires_at=renewed_exp,
+                updated_at=now,
+            )
         )
         result = await self.session.execute(stmt)
         won_transition = bool(result.rowcount == 1)
@@ -163,33 +228,51 @@ class PaymentService:
         await self.session.refresh(job)
 
         if not won_transition:
-            logger.info(
-                "Payment %s approved for job %s, but job already transitioned (status=%s); "
-                "skipping duplicate dispatch.",
-                payment.external_payment_id,
-                job.id,
-                job.status,
-            )
+            # Late Pix payment arriving AFTER job expired/failed must be refunded automatically!
+            if (
+                job.status in {JobStatus.EXPIRED.value, JobStatus.FAILED.value}
+                and not job.r2_output_key
+            ):
+                try:
+                    await self.refund_payment_record(
+                        payment,
+                        reason=f"Pagamento confirmado após o job já estar em {job.status}.",
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed immediate auto-refund for late payment %s on job %s; "
+                        "ReconcileService will retry.",
+                        payment.external_payment_id,
+                        job.id,
+                    )
+            else:
+                logger.info(
+                    "Payment %s approved for job %s, but job already transitioned (status=%s); "
+                    "skipping duplicate dispatch.",
+                    payment.external_payment_id,
+                    job.id,
+                    job.status,
+                )
             return job, False
 
         logger.info(
             "Atomically transitioned job %s AWAITING_PAYMENT -> PAID; dispatching full render.",
             job.id,
         )
-        await self.job_service.dispatch_full_render(job)
-        return job, True
+        try:
+            await self.job_service.dispatch_full_render(job)
+            return job, True
+        except Exception:
+            # Job stays safely in PAID so ReconcileService retries dispatch or auto-refunds.
+            logger.exception(
+                "Initial full-render dispatch failed for PAID job %s; "
+                "left in PAID for reconciliation.",
+                job.id,
+            )
+            return job, False
 
-    async def sync_job_payment(
-        self,
-        job_id: UUID,
-        access_token: str | None,
-    ) -> PaymentSyncResult:
-        """Query gateway directly for latest Pix status (manual button & >15s active polling)."""
-        job = await self.job_service.get_authorized_job(job_id, access_token)
-        payment = await self.payments.get_latest_for_job(job.id)
-        if payment is None:
-            raise DomainError("Nenhuma cobrança Pix foi gerada para este job.")
-
+    async def sync_payment_internal(self, job: RenderJob, payment: Payment) -> PaymentSyncResult:
+        """Internal sync helper shared by public /sync route and background ReconcileService."""
         if job.status != JobStatus.AWAITING_PAYMENT.value:
             return PaymentSyncResult(job=job, payment=payment, dispatched=False)
 
@@ -212,6 +295,18 @@ class PaymentService:
             await self.session.commit()
 
         return PaymentSyncResult(job=job, payment=payment, dispatched=False)
+
+    async def sync_job_payment(
+        self,
+        job_id: UUID,
+        access_token: str | None,
+    ) -> PaymentSyncResult:
+        """Query gateway directly for latest Pix status (manual button & >15s active polling)."""
+        job = await self.job_service.get_authorized_job(job_id, access_token)
+        payment = await self.payments.get_latest_for_job(job.id)
+        if payment is None:
+            raise DomainError("Nenhuma cobrança Pix foi gerada para este job.")
+        return await self.sync_payment_internal(job, payment)
 
     async def process_webhook(
         self,
@@ -256,6 +351,21 @@ class PaymentService:
                 dispatched=False,
             )
 
+        # Look up the Payment BEFORE burning provider_event_id so a fast webhook arriving
+        # before our local DB commit is retried cleanly by the gateway instead of dropped.
+        payment = await self.payments.get_by_external_id(event.external_payment_id)
+        if payment is None:
+            logger.warning(
+                "Webhook event %s arrived before Payment %s was persisted; requesting retry.",
+                event.provider_event_id,
+                event.external_payment_id,
+            )
+            return WebhookProcessResult(
+                status="payment_not_found_retry",
+                provider_event_id=event.provider_event_id,
+                dispatched=False,
+            )
+
         payload_hash = hashlib.sha256(raw_body).hexdigest()
         try:
             await self.webhook_events.create(
@@ -273,20 +383,6 @@ class PaymentService:
             )
             return WebhookProcessResult(
                 status="duplicate_ignored",
-                provider_event_id=event.provider_event_id,
-                dispatched=False,
-            )
-
-        payment = await self.payments.get_by_external_id(event.external_payment_id)
-        if payment is None:
-            await self.session.commit()
-            logger.warning(
-                "Webhook event %s references unknown payment %s.",
-                event.provider_event_id,
-                event.external_payment_id,
-            )
-            return WebhookProcessResult(
-                status="payment_not_found",
                 provider_event_id=event.provider_event_id,
                 dispatched=False,
             )
@@ -330,7 +426,7 @@ class PaymentService:
     ) -> PaymentSyncResult:
         """Dev-only helper to approve a MockPix charge and run the full dispatch pipeline."""
         if (
-            self.settings.app_env == "production"
+            self.settings.app_env in {"production", "staging"}
             or not isinstance(self.gateway, MockPixGateway)
         ):
             raise UnauthorizedJobAccessError(

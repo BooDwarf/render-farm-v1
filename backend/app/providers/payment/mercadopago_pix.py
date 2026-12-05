@@ -1,8 +1,10 @@
 import hashlib
 import hmac
+import json
 import logging
+import time
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -14,6 +16,7 @@ from app.providers.payment.base import (
     ParsedWebhookEvent,
     PaymentGateway,
     PixChargeResult,
+    PixRefundResult,
     PixStatusResult,
 )
 
@@ -51,6 +54,12 @@ def build_mercadopago_manifest(
     return "".join(parts)
 
 
+def _format_mp_datetime(dt: datetime) -> str:
+    """Format an aware UTC datetime in Mercado Pago ISO-8601 millisecond format."""
+    utc_dt = dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+    return utc_dt.strftime("%Y-%m-%dT%H:%M:%S.000+00:00")
+
+
 class MercadoPagoPixGateway(PaymentGateway):
     """Mercado Pago Pix Sandbox/Production implementation using async httpx."""
 
@@ -66,6 +75,8 @@ class MercadoPagoPixGateway(PaymentGateway):
         self._access_token = settings.mercadopago_access_token
         self._webhook_secret = settings.mercadopago_webhook_secret
         self._app_env = settings.app_env
+        self._pix_expiration_minutes = settings.pix_expiration_minutes
+        self._timestamp_tolerance_sec = settings.webhook_timestamp_tolerance_seconds
         self._http_client = http_client
         self._api_base_url = api_base_url.rstrip("/")
 
@@ -90,12 +101,17 @@ class MercadoPagoPixGateway(PaymentGateway):
         payer_email: str,
         description: str,
         idempotency_key: str,
+        expires_at: datetime | None = None,
     ) -> PixChargeResult:
+        effective_exp = expires_at or (
+            datetime.now(UTC) + timedelta(minutes=max(5, self._pix_expiration_minutes))
+        )
         body = {
             "transaction_amount": round(amount_cents / 100.0, 2),
             "description": description,
             "payment_method_id": "pix",
             "external_reference": job_id,
+            "date_of_expiration": _format_mp_datetime(effective_exp),
             "payer": {
                 "email": payer_email,
             },
@@ -181,15 +197,64 @@ class MercadoPagoPixGateway(PaymentGateway):
             raw_payload=data,
         )
 
+    async def refund_payment(
+        self,
+        external_payment_id: str,
+        *,
+        amount_cents: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> PixRefundResult:
+        url = f"{self._api_base_url}/v1/payments/{external_payment_id}/refunds"
+        body: dict[str, Any] = {}
+        if amount_cents is not None and amount_cents > 0:
+            body["amount"] = round(amount_cents / 100.0, 2)
+
+        headers = self._auth_headers(
+            idempotency_key=idempotency_key or f"refund-{external_payment_id}",
+        )
+        if self._http_client is not None:
+            resp = await self._http_client.post(
+                url,
+                json=body if body else None,
+                headers=headers,
+                timeout=20.0,
+            )
+        else:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                resp = await client.post(
+                    url,
+                    json=body if body else None,
+                    headers=headers,
+                )
+
+        if resp.status_code >= 400:
+            logger.error(
+                "Mercado Pago refund_payment(%s) failed (%s): %s",
+                external_payment_id,
+                resp.status_code,
+                resp.text[:500],
+            )
+            raise DomainError(
+                "Não foi possível processar o estorno automático no Mercado Pago."
+            )
+
+        data: dict[str, Any] = resp.json()
+        return PixRefundResult(
+            external_payment_id=external_payment_id,
+            refund_id=str(data.get("id", f"mp-refund-{external_payment_id}")),
+            status=PaymentStatus.REFUNDED.value,
+            raw_payload=data,
+        )
+
     def verify_webhook_signature(
         self,
         *,
         headers: Mapping[str, str],
         query_params: Mapping[str, str],
         raw_body: bytes,
+        now_ts: int | None = None,
     ) -> bool:
-        """Verify Mercado Pago x-signature header (ts=...,v1=...) using HMAC-SHA256."""
-        del raw_body
+        """Verify Mercado Pago x-signature (ts=...,v1=...), timestamp tolerance & body binding."""
         if not self._webhook_secret:
             if self._app_env == "production":
                 logger.error("MERCADOPAGO_WEBHOOK_SECRET is unset in production!")
@@ -214,7 +279,48 @@ class MercadoPagoPixGateway(PaymentGateway):
         if not ts or not v1:
             return False
 
+        # Reject replay attacks using stale/future timestamps outside tolerance window
+        if self._timestamp_tolerance_sec > 0:
+            try:
+                ts_int = int(ts)
+            except ValueError:
+                return False
+            # Support both seconds and millisecond timestamps (MP sometimes sends ms)
+            if ts_int > 10_000_000_000:
+                ts_int //= 1000
+            current_ts = int(time.time()) if now_ts is None else now_ts
+            if abs(current_ts - ts_int) > self._timestamp_tolerance_sec:
+                logger.warning(
+                    "Rejected Mercado Pago webhook with stale timestamp ts=%s (now=%s)",
+                    ts,
+                    current_ts,
+                )
+                return False
+
         data_id = query_params.get("data.id") or query_params.get("id") or ""
+        if not data_id:
+            return False
+
+        # Ensure unsigned JSON body data.id matches the signed query data.id
+        if raw_body:
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return False
+            if isinstance(parsed, dict):
+                body_data = parsed.get("data")
+                if (
+                    isinstance(body_data, dict)
+                    and body_data.get("id") is not None
+                    and str(body_data["id"]).strip().lower() != data_id.strip().lower()
+                ):
+                    logger.warning(
+                        "Webhook body data.id (%s) mismatches signed query data.id (%s)",
+                        body_data["id"],
+                        data_id,
+                    )
+                    return False
+
         manifest = build_mercadopago_manifest(
             data_id=data_id,
             request_id=request_id,
@@ -238,8 +344,9 @@ class MercadoPagoPixGateway(PaymentGateway):
         if event_type and event_type != "payment":
             return None
 
+        # Prefer signed query param data.id over unsigned body field
         data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-        ext_id = data.get("id") or query_params.get("data.id") or query_params.get("id")
+        ext_id = query_params.get("data.id") or query_params.get("id") or data.get("id")
         if not ext_id:
             return None
 

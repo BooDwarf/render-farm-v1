@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import JobStatus, RenderJob
-from app.db.repositories import JobRepository
+from app.db.repositories import ACTIVE_PROTECTED_JOB_STATUSES, JobRepository
 from app.providers.storage.base import StorageProvider
 from app.services.state_machine import can_transition, transition_job
 
@@ -35,7 +35,7 @@ def collect_job_storage_keys(job: RenderJob) -> list[str]:
 
 
 class CleanupService:
-    """Deletes expired job artifacts from storage (>24h) and marks jobs EXPIRED."""
+    """Deletes expired non-active job artifacts (>24h) by key + prefix and marks jobs EXPIRED."""
 
     def __init__(self, *, session: AsyncSession, storage: StorageProvider) -> None:
         self.session = session
@@ -52,11 +52,20 @@ class CleanupService:
         expired_ids: list[str] = []
 
         for job in expired_jobs:
-            keys = collect_job_storage_keys(job)
-            if keys:
-                total_deleted += await self.storage.delete_objects(keys)
+            # Extra defense-in-depth: never purge active/paid jobs in flight
+            if job.status in ACTIVE_PROTECTED_JOB_STATUSES:
+                continue
 
-            # Respect strict state machine even for stuck intermediate states (>24h abandoned)
+            # 1. Delete all explicitly tracked keys (including any legacy/custom key paths)
+            keys = collect_job_storage_keys(job)
+            deleted_for_job = 0
+            if keys:
+                deleted_for_job += await self.storage.delete_objects(keys)
+
+            # 2. Delete by prefix jobs/{id}/ to purge orphaned uploads, partial frames, etc.
+            deleted_for_job += await self.storage.delete_prefix(f"jobs/{job.id}/")
+            total_deleted += deleted_for_job
+
             if can_transition(job.status, JobStatus.EXPIRED):
                 transition_job(job, JobStatus.EXPIRED)
             else:
@@ -71,7 +80,7 @@ class CleanupService:
             logger.info(
                 "Expired job %s and deleted %s storage object(s).",
                 job.id,
-                len(keys),
+                deleted_for_job,
             )
 
         await self.session.commit()

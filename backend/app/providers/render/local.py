@@ -7,7 +7,12 @@ import tempfile
 from pathlib import Path
 
 from app.core.config import Settings
-from app.providers.render.base import RenderProvider, WorkerRenderPayload
+from app.providers.render.base import (
+    ProviderCapabilities,
+    ProviderJobStatus,
+    RenderProvider,
+    WorkerRenderPayload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,12 +53,23 @@ def build_sanitized_worker_env() -> dict[str, str]:
 
 
 class LocalRenderProvider(RenderProvider):
-    """Dispatches isolated render_worker subprocesses using local Blender CLI (Windows/Linux)."""
+    """Dispatches isolated render_worker subprocesses using local Blender CLI (dev only)."""
 
     provider_name = "local"
+    _processes: dict[str, subprocess.Popen[bytes]] = {}
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+
+    def capabilities(self) -> ProviderCapabilities:
+        return ProviderCapabilities(
+            provider_name=self.provider_name,
+            gpu_type=self._settings.blender_cycles_device,
+            hourly_usd=self._settings.provider_hourly_usd,
+            max_timeout_sec=self._settings.local_render_max_timeout_seconds,
+            supports_cancel=True,
+            strict_gpu=self._settings.effective_render_strict_gpu,
+        )
 
     async def submit_render(self, payload: WorkerRenderPayload) -> str:
         with tempfile.NamedTemporaryFile(
@@ -82,6 +98,7 @@ class LocalRenderProvider(RenderProvider):
             creationflags=creationflags,
         )
         provider_job_id = f"local-{proc.pid}"
+        self._processes[provider_job_id] = proc
         logger.info(
             "Dispatched isolated local worker pid=%s for job %s (mode=%s, device=%s)",
             proc.pid,
@@ -90,3 +107,25 @@ class LocalRenderProvider(RenderProvider):
             payload.cycles_device,
         )
         return provider_job_id
+
+    async def get_status(self, provider_job_id: str) -> ProviderJobStatus:
+        proc = self._processes.get(provider_job_id)
+        if proc is None:
+            return ProviderJobStatus(provider_job_id=provider_job_id, state="UNKNOWN")
+        rc = proc.poll()
+        if rc is None:
+            return ProviderJobStatus(provider_job_id=provider_job_id, state="RUNNING")
+        if rc == 0:
+            return ProviderJobStatus(provider_job_id=provider_job_id, state="COMPLETED")
+        return ProviderJobStatus(
+            provider_job_id=provider_job_id,
+            state="FAILED",
+            detail=f"Local worker exited with code {rc}",
+        )
+
+    async def cancel(self, provider_job_id: str) -> bool:
+        proc = self._processes.get(provider_job_id)
+        if proc is None or proc.poll() is not None:
+            return False
+        proc.kill()
+        return True

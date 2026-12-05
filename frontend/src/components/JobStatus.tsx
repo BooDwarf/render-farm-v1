@@ -232,11 +232,12 @@ export function JobStatusView({ job, shareUrl, onStartNewUpload }: JobStatusProp
         </main>
 
         <aside className="aside">
-          {isDone ? (
+          {isDone || (isPausedCap && job.output_download_url) ? (
             <section className="quote" aria-label="Download dos quadros">
-              <p className="label">ARQUIVOS PRONTOS</p>
+              <p className="label">{isDone ? "ARQUIVOS PRONTOS" : "QUADROS PRESERVADOS"}</p>
               <p className="price">
-                {totalFrames} {totalFrames === 1 ? "quadro" : "quadros"}
+                {isDone ? totalFrames : renderedFrames}{" "}
+                {(isDone ? totalFrames : renderedFrames) === 1 ? "quadro" : "quadros"}
               </p>
               <p className="quote__note">
                 Disponível até {formatDateTimeBr(job.expires_at)}. Os arquivos são removidos
@@ -248,7 +249,7 @@ export function JobStatusView({ job, shareUrl, onStartNewUpload }: JobStatusProp
               {job.output_download_url && (
                 <LinkButton href={job.output_download_url} download variant="primary">
                   <Download size={16} strokeWidth={1.75} />
-                  Baixar quadros (.zip)
+                  {isDone ? "Baixar quadros (.zip)" : "Baixar quadros prontos (.zip)"}
                 </LinkButton>
               )}
             </section>

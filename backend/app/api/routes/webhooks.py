@@ -54,6 +54,11 @@ async def _handle_webhook(
         query_params=dict(request.query_params),
         raw_body=raw_body,
     )
+    if result.status == "payment_not_found_retry":
+        raise HTTPException(
+            status_code=503,
+            detail="Payment not yet persisted locally; please retry webhook delivery.",
+        )
     return WebhookAckResponse(
         status=result.status,
         provider_event_id=result.provider_event_id,

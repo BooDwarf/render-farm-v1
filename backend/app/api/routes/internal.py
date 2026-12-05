@@ -4,15 +4,24 @@ from uuid import UUID
 
 from fastapi import APIRouter, Header, HTTPException
 
-from app.api.deps import DBSessionDep, JobServiceDep, SettingsDep, StorageDep
+from app.api.deps import (
+    DBSessionDep,
+    JobServiceDep,
+    PaymentGatewayDep,
+    PaymentServiceDep,
+    RenderProviderDep,
+    SettingsDep,
+    StorageDep,
+)
 from app.core.security import verify_worker_callback_token
-from app.schemas.payment import CleanupResponse
+from app.schemas.payment import CleanupResponse, ReconcileResponse
 from app.schemas.worker import (
     WorkerCompleteCallbackRequest,
     WorkerFrameCallbackRequest,
     WorkerStageCallbackRequest,
 )
 from app.services.cleanup_service import CleanupService
+from app.services.reconcile_service import ReconcileService
 
 router = APIRouter(tags=["internal-worker"])
 
@@ -30,7 +39,7 @@ def _verify_callback_auth(
         raise HTTPException(status_code=403, detail="Invalid or expired worker callback token.")
 
 
-def _verify_cleanup_auth(
+def _verify_internal_admin_auth(
     *,
     expected_token: str,
     x_internal_token: str | None,
@@ -40,7 +49,7 @@ def _verify_cleanup_auth(
     if not provided and authorization and authorization.lower().startswith("bearer "):
         provided = authorization[7:].strip()
     if not provided or not hmac.compare_digest(provided, expected_token):
-        raise HTTPException(status_code=403, detail="Token interno de limpeza inválido ou ausente.")
+        raise HTTPException(status_code=403, detail="Token interno inválido ou ausente.")
 
 
 @router.post("/api/v1/internal/jobs/{job_id}/frames/{frame_number}")
@@ -113,7 +122,7 @@ async def trigger_expired_cleanup(
     x_internal_token: Annotated[str | None, Header(alias="X-Internal-Token")] = None,
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
 ) -> CleanupResponse:
-    _verify_cleanup_auth(
+    _verify_internal_admin_auth(
         expected_token=settings.internal_cleanup_token,
         x_internal_token=x_internal_token,
         authorization=authorization,
@@ -124,4 +133,40 @@ async def trigger_expired_cleanup(
         expired_jobs_count=result.expired_jobs_count,
         deleted_objects_count=result.deleted_objects_count,
         expired_job_ids=result.expired_job_ids,
+    )
+
+
+@router.post("/api/v1/internal/reconcile", response_model=ReconcileResponse)
+@router.post("/internal/reconcile", response_model=ReconcileResponse, include_in_schema=False)
+async def trigger_reconciliation(
+    session: DBSessionDep,
+    settings: SettingsDep,
+    job_service: JobServiceDep,
+    payment_service: PaymentServiceDep,
+    render_provider: RenderProviderDep,
+    payment_gateway: PaymentGatewayDep,
+    x_internal_token: Annotated[str | None, Header(alias="X-Internal-Token")] = None,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+) -> ReconcileResponse:
+    _verify_internal_admin_auth(
+        expected_token=settings.internal_cleanup_token,
+        x_internal_token=x_internal_token,
+        authorization=authorization,
+    )
+    service = ReconcileService(
+        session=session,
+        settings=settings,
+        job_service=job_service,
+        payment_service=payment_service,
+        render_provider=render_provider,
+        payment_gateway=payment_gateway,
+    )
+    res = await service.reconcile()
+    return ReconcileResponse(
+        synced_payments=res.synced_payments,
+        retried_paid_dispatches=res.retried_paid_dispatches,
+        failed_stuck_jobs=res.failed_stuck_jobs,
+        refunded_payments=res.refunded_payments,
+        cancelled_provider_jobs=res.cancelled_provider_jobs,
+        actions=res.actions,
     )

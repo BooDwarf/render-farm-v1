@@ -13,6 +13,7 @@ class PriceQuote:
     remaining_frames: int
     is_still_image: bool
     pure_render_sec_per_frame: float
+    overhead_sec_per_frame: float
     fixed_overhead_sec: float
     estimated_total_gpu_sec: float
     estimated_gpu_hours: float
@@ -49,15 +50,30 @@ def calculate_price_quote(
     is_still_image: bool,
     settings: Settings,
     still_preview_scale: float = STILL_PREVIEW_SCALE_FACTOR,
+    sample_overhead_secs: list[float] | None = None,
+    provider_hourly_usd: float | None = None,
 ) -> PriceQuote:
-    """Compute transparent BRL price quote and overdraft-0 max_budget_sec from pure Cycles time."""
+    """Compute BRL price quote and overdraft-0 max_budget_sec including per-frame overhead."""
     if total_frames <= 0:
         raise ValueError("total_frames must be positive.")
-    valid_samples = [float(s) for s in sample_pure_render_secs if float(s) > 0]
+    valid_samples = [
+        float(s)
+        for s in sample_pure_render_secs
+        if math.isfinite(float(s)) and float(s) > 0
+    ]
     if not valid_samples:
         raise ValueError("At least one positive pure Cycles render duration is required.")
 
     avg_sample_sec = sum(valid_samples) / len(valid_samples)
+
+    valid_overheads = [
+        float(o)
+        for o in (sample_overhead_secs or [])
+        if math.isfinite(float(o)) and float(o) >= 0.0
+    ]
+    overhead_sec_per_frame = (
+        sum(valid_overheads) / len(valid_overheads) if valid_overheads else 0.0
+    )
 
     if is_still_image:
         if not (0.0 < still_preview_scale <= 1.0):
@@ -72,9 +88,16 @@ def calculate_price_quote(
         remaining_frames = max(0, total_frames - reusable)
 
     fixed_overhead_sec = float(settings.fixed_overhead_sec)
-    estimated_total_gpu_sec = pure_render_sec_per_frame * remaining_frames + fixed_overhead_sec
+    per_frame_wall_sec = pure_render_sec_per_frame + overhead_sec_per_frame
+    estimated_total_gpu_sec = per_frame_wall_sec * remaining_frames + fixed_overhead_sec
     estimated_gpu_hours = estimated_total_gpu_sec / 3600.0
-    gpu_cost_brl = estimated_gpu_hours * settings.provider_hourly_usd * settings.usd_to_brl_rate
+
+    effective_hourly_usd = (
+        float(provider_hourly_usd)
+        if provider_hourly_usd is not None and provider_hourly_usd > 0
+        else float(settings.provider_hourly_usd)
+    )
+    gpu_cost_brl = estimated_gpu_hours * effective_hourly_usd * settings.usd_to_brl_rate
 
     if settings.gpu_rate_per_second_brl is not None and settings.gpu_rate_per_second_brl > 0:
         raw_price_brl = estimated_total_gpu_sec * settings.gpu_rate_per_second_brl
@@ -95,6 +118,7 @@ def calculate_price_quote(
         remaining_frames=remaining_frames,
         is_still_image=is_still_image,
         pure_render_sec_per_frame=round(pure_render_sec_per_frame, 4),
+        overhead_sec_per_frame=round(overhead_sec_per_frame, 4),
         fixed_overhead_sec=fixed_overhead_sec,
         estimated_total_gpu_sec=round(estimated_total_gpu_sec, 2),
         estimated_gpu_hours=round(estimated_gpu_hours, 6),
