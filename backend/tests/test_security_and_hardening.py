@@ -104,7 +104,22 @@ def _base_settings(tmp_path: Path, **overrides: Any) -> Settings:
 # ---------------------------------------------------------------------------
 # C6: Fail-fast configuration validation in staging/production
 # ---------------------------------------------------------------------------
-def test_c6_runtime_security_validation_blocks_insecure_production_defaults() -> None:
+def test_c6_runtime_security_validation_blocks_insecure_production_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for var in (
+        "SECRET_KEY",
+        "INTERNAL_CLEANUP_TOKEN",
+        "STORAGE_PROVIDER",
+        "RENDER_PROVIDER",
+        "PAYMENT_GATEWAY",
+        "APP_BASE_URL",
+        "MERCADOPAGO_ACCESS_TOKEN",
+        "MERCADOPAGO_WEBHOOK_SECRET",
+        "RATE_LIMIT_ENABLED",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
     insecure = Settings(_env_file=None, app_env="production")  # type: ignore[call-arg]
     with pytest.raises(RuntimeError, match="Configuração insegura bloqueada") as exc_info:
         insecure.validate_runtime_security()
