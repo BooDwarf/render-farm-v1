@@ -11,6 +11,7 @@ from app.core.config import Settings
 from app.core.exceptions import DomainError
 from app.providers.email.base import EmailProvider
 from app.providers.email.dev_email import DevEmailProvider
+from app.providers.email.none_email import NoneEmailProvider
 from app.providers.email.resend_email import ResendEmailProvider
 from app.providers.email.smtp_email import SMTPEmailProvider
 from app.providers.inspect.base import InspectionProvider
@@ -134,6 +135,8 @@ def create_email_provider(settings: Settings) -> EmailProvider:
     mode = str(settings.email_provider).strip().lower()
     if mode == "dev":
         return DevEmailProvider(settings)
+    if mode == "none":
+        return NoneEmailProvider()
     if mode == "resend":
         if not settings.resend_api_key.strip():
             raise ProviderConfigurationError(
@@ -151,5 +154,5 @@ def create_email_provider(settings: Settings) -> EmailProvider:
 
     raise ProviderConfigurationError(
         f"EMAIL_PROVIDER '{settings.email_provider}' não suportado. "
-        "Use 'dev', 'resend' ou 'smtp'."
+        "Use 'dev', 'none', 'resend' ou 'smtp'."
     )

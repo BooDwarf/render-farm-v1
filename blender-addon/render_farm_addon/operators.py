@@ -13,6 +13,7 @@ import queue
 import shutil
 import threading
 import webbrowser
+from http.client import HTTPException
 
 import bpy  # type: ignore[import-not-found]
 from bpy.types import Operator  # type: ignore[import-not-found]
@@ -111,7 +112,7 @@ class RENDERFARM_OT_submit(Operator):
             out.put(("cancelled",))
         except ApiError as exc:
             out.put(("error", exc.detail))
-        except (OSError, ValueError, KeyError) as exc:
+        except (OSError, ValueError, KeyError, HTTPException) as exc:
             out.put(("error", str(exc) or exc.__class__.__name__))
 
     def execute(self, context: bpy.types.Context) -> set[str]:

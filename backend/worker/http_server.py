@@ -31,13 +31,22 @@ class WorkerJobRegistry:
         self._lock = threading.Lock()
         self._jobs: dict[str, dict[str, Any]] = {}
 
-    def register(self, provider_job_id: str) -> None:
+    def register(self, provider_job_id: str) -> threading.Event:
+        """Create the entry and return the event that `cancel` sets to stop Blender."""
+        cancel_event = threading.Event()
         with self._lock:
-            self._jobs[provider_job_id] = {"state": "QUEUED", "detail": None, "cancelled": False}
+            self._jobs[provider_job_id] = {
+                "state": "QUEUED",
+                "detail": None,
+                "cancel_event": cancel_event,
+            }
+        return cancel_event
 
     def set_state(self, provider_job_id: str, state: str, detail: str | None = None) -> None:
         with self._lock:
             entry = self._jobs.setdefault(provider_job_id, {})
+            if entry.get("state") == "CANCELLED":
+                return
             entry["state"] = state
             entry["detail"] = detail
 
@@ -51,9 +60,9 @@ class WorkerJobRegistry:
             entry = self._jobs.get(provider_job_id)
             if entry is None:
                 return False
-            entry["cancelled"] = True
             if entry.get("state") in {"QUEUED", "RUNNING"}:
                 entry["state"] = "CANCELLED"
+                entry["cancel_event"].set()
             return True
 
 
@@ -130,12 +139,14 @@ def create_worker_handler(
                 if payload is None:
                     return
                 provider_job_id = f"http-{uuid.uuid4().hex[:16]}"
-                job_registry.register(provider_job_id)
+                cancel_event = job_registry.register(provider_job_id)
 
                 def _run() -> None:
                     job_registry.set_state(provider_job_id, "RUNNING")
                     try:
-                        res = execute_modal_render(payload, blender_bin=blender_bin)
+                        res = execute_modal_render(
+                            payload, blender_bin=blender_bin, cancel_event=cancel_event
+                        )
                         outcome = str(res.get("outcome", "FAILED"))
                         if outcome == "COMPLETED":
                             job_registry.set_state(provider_job_id, "COMPLETED")

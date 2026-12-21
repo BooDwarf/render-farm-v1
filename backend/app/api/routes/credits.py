@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from uuid import UUID
 
@@ -24,6 +25,8 @@ from app.schemas.credits import (
     CreditTopupResponse,
 )
 from app.services.credit_service import CreditService, should_auto_poll_topup
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/credits", tags=["credits"])
 
@@ -159,7 +162,7 @@ async def get_credit_topup(
             sync_res = await service.sync_topup_internal(topup)
             return _topup_to_response(sync_res.topup, sync_res.balance_centavos)
         except Exception:
-            pass
+            logger.warning("Top-up %s could not be synced while polling", topup_id, exc_info=True)
     balance = await service.get_balance(current_user.id)
     return _topup_to_response(topup, balance)
 

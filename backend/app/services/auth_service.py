@@ -134,10 +134,34 @@ class AuthService:
                 html_body=html_body,
                 text_body=text_body,
             )
-        except Exception:
-            logger.exception("Failed sending OTP email to %s", normalized_email)
+        except Exception as exc:
+            # Without the code nobody can log in, so say it failed instead of "check your inbox".
+            logger.exception("Failed sending OTP email")
+            raise DomainError(
+                "Não foi possível enviar o código agora. Tente novamente em alguns minutos."
+            ) from exc
 
         return GENERIC_OTP_REQUEST_MESSAGE
+
+    async def open_session(
+        self,
+        user: User,
+        raw_session_token: str,
+        *,
+        now: datetime,
+        user_agent: str | None,
+        client_ip: str | None,
+    ) -> None:
+        session_ttl_days = max(1, int(self.settings.auth_session_ttl_days))
+        await self.sessions.create(
+            UserSession(
+                user_id=user.id,
+                session_token_hash=hash_token(raw_session_token),
+                user_agent=(user_agent or "")[:512] or None,
+                ip_prefix=extract_ip_prefix(client_ip),
+                expires_at=now + timedelta(days=session_ttl_days),
+            )
+        )
 
     async def verify_otp(
         self,
@@ -188,15 +212,9 @@ class AuthService:
         user = await self.users.get_or_create_by_email(normalized_email, now=now)
 
         raw_session_token = generate_access_token()
-        session_ttl_days = max(1, int(self.settings.auth_session_ttl_days))
-        session_row = UserSession(
-            user_id=user.id,
-            session_token_hash=hash_token(raw_session_token),
-            user_agent=(user_agent or "")[:512] or None,
-            ip_prefix=extract_ip_prefix(client_ip),
-            expires_at=now + timedelta(days=session_ttl_days),
+        await self.open_session(
+            user, raw_session_token, now=now, user_agent=user_agent, client_ip=client_ip
         )
-        await self.sessions.create(session_row)
 
         # Anti-IDOR claim:
         # 1) Unclaimed jobs matching the verified email

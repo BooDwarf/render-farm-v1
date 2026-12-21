@@ -74,7 +74,7 @@ def test_modal_app_execute_delegates_to_render_worker_and_blocks_secrets(
 ) -> None:
     captured: list[dict[str, Any]] = []
 
-    def fake_execute(payload: dict[str, Any]) -> dict[str, Any]:
+    def fake_execute(payload: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
         captured.append(payload)
         return {"outcome": "COMPLETED", "rendered_frames": 1}
 

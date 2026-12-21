@@ -1,5 +1,6 @@
 import mimetypes
 from pathlib import Path
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
@@ -62,7 +63,7 @@ async def upload_local_object(
         content_length=cl,
     )
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dest_path.with_suffix(dest_path.suffix + ".uploading")
+    tmp_path = dest_path.with_name(f"{dest_path.name}.{uuid4().hex}.uploading")
 
     total_written = 0
     max_bytes = (

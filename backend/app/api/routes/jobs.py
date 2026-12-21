@@ -2,7 +2,7 @@ import hmac
 import logging
 from uuid import UUID
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 
 from app.api.deps import (
     AddonApiKeyDep,
@@ -18,7 +18,7 @@ from app.api.deps import (
     StorageDep,
 )
 from app.core.config import Settings
-from app.db.models import JobStatus
+from app.db.models import JobStatus, RenderJob
 from app.schemas.credits import PayWithCreditsResponse
 from app.schemas.job import (
     ConfirmUploadResponse,
@@ -39,10 +39,15 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
+BROWSER_IMAGE_SUFFIXES = (".png", ".jpg", ".webp")
+MAX_PLAYER_FRAMES = 240
+
 
 def extract_client_ip(request: Request, settings: Settings) -> str | None:
     """Extract client IP safely; only trust X-Forwarded-For when behind a configured proxy."""
     peer_ip = request.client.host if request.client else None
+    if settings.client_ip_header:
+        return (request.headers.get(settings.client_ip_header) or "").strip() or peer_ip
     if not settings.trust_proxy_headers:
         return peer_ip
 
@@ -60,6 +65,19 @@ def extract_client_ip(request: Request, settings: Settings) -> str | None:
                     return hop
             return hops[0]
     return peer_ip
+
+
+def _pick_playable_frames(job: RenderJob) -> set[UUID]:
+    """Finished frames the browser player can show: at most 240, evenly spread over the job."""
+    if job.status not in {JobStatus.DONE.value, JobStatus.PAUSED_BUDGET_CAP.value}:
+        return set()
+    ready = [
+        frame.id
+        for frame in job.frames
+        if frame.r2_clean_key and frame.r2_clean_key.lower().endswith(BROWSER_IMAGE_SUFFIXES)
+    ]
+    step = -(-len(ready) // MAX_PLAYER_FRAMES) or 1
+    return set(ready[::step])
 
 
 def is_trusted_addon_key(provided: str | None, settings: Settings) -> bool:
@@ -83,6 +101,11 @@ async def create_job(
     current_user: OptionalCurrentUserDep,
     addon_api_key: AddonApiKeyDep,
 ) -> CreateJobResponse:
+    if not settings.uploads_enabled:
+        raise HTTPException(
+            status_code=403,
+            detail="Esta demonstração usa cenas de exemplo. Escolha uma delas para testar.",
+        )
     client_ip = extract_client_ip(request, settings)
     if is_trusted_addon_key(addon_api_key, settings):
         logger.info("Job creation authenticated via Blender add-on key (Turnstile skipped)")
@@ -320,12 +343,16 @@ async def get_job(
             logger.warning("Active payment polling failed transiently for job %s", job.id)
 
     is_expired = job.status == JobStatus.EXPIRED.value
+    playable = _pick_playable_frames(job)
     frame_items: list[JobFrameResponse] = []
     for frame in job.frames:
         watermarked_url: str | None = None
         if frame.r2_watermarked_key and not is_expired:
             signed = await storage.generate_presigned_download_url(frame.r2_watermarked_key)
             watermarked_url = signed.url
+        image_url: str | None = None
+        if frame.id in playable and frame.r2_clean_key:
+            image_url = (await storage.generate_presigned_download_url(frame.r2_clean_key)).url
         frame_items.append(
             JobFrameResponse(
                 frame_number=frame.frame_number,
@@ -333,6 +360,7 @@ async def get_job(
                 is_sample=frame.is_sample,
                 pure_render_sec=frame.pure_render_sec,
                 watermarked_url=watermarked_url,
+                image_url=image_url,
             )
         )
 
@@ -382,6 +410,7 @@ async def get_job(
         expires_at=job.expires_at,
         created_at=job.created_at,
         updated_at=job.updated_at,
+        is_sample=job.sample_scene_id is not None,
         frames=frame_items,
         latest_payment=latest_payment_dto,
     )

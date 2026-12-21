@@ -17,6 +17,7 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -111,6 +112,7 @@ def execute_modal_render(
     payload: dict[str, Any],
     *,
     blender_bin: str = MODAL_BLENDER_BIN,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Sanitize container binary path and execute isolated render_worker."""
     validate_isolated_payload(payload)
@@ -119,7 +121,7 @@ def execute_modal_render(
     container_payload.setdefault("cycles_device", "OPTIX")
     # Default strict_gpu=True on paid cloud GPU nodes (fail fast on VRAM OOM instead of CPU)
     container_payload.setdefault("strict_gpu", True)
-    return execute_worker_payload(container_payload)
+    return execute_worker_payload(container_payload, cancel_event=cancel_event)
 
 
 def execute_isolated_inspect(

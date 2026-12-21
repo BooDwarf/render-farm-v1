@@ -31,7 +31,7 @@ from app.db.models import (
 )
 from app.db.repositories import JobRepository
 from app.providers.payment.mock_pix import MockPixGateway
-from app.providers.render.base import ProviderJobStatus, RenderProvider, WorkerRenderPayload
+from app.providers.render.base import RenderProvider, WorkerRenderPayload
 from app.providers.storage.local import LocalStorageProvider
 from app.schemas.worker import WorkerCompleteCallbackRequest, WorkerFrameCallbackRequest
 from app.services.cleanup_service import CleanupService
@@ -49,7 +49,7 @@ class FakeRenderProvider(RenderProvider):
 
     def __init__(self) -> None:
         self.fail_submit = False
-        self.fail_status = False
+        self.fail_cancel = False
         self.submitted: list[WorkerRenderPayload] = []
         self.cancelled: list[str] = []
 
@@ -59,12 +59,9 @@ class FakeRenderProvider(RenderProvider):
         self.submitted.append(payload)
         return f"fake-{len(self.submitted)}"
 
-    async def get_status(self, provider_job_id: str) -> ProviderJobStatus:
-        if self.fail_status:
-            raise RuntimeError("provider fora do ar")
-        return ProviderJobStatus(provider_job_id=provider_job_id, state="RUNNING")
-
     async def cancel(self, provider_job_id: str) -> bool:
+        if self.fail_cancel:
+            raise RuntimeError("provider fora do ar")
         self.cancelled.append(provider_job_id)
         return True
 
@@ -447,7 +444,7 @@ async def test_one_broken_job_does_not_stop_refunds_for_the_others(world: World)
     await world.pix(stuck, "pix-stuck", PaymentStatus.APPROVED)
     failed = await world.job(JobStatus.FAILED)
     await world.pix(failed, "pix-failed", PaymentStatus.APPROVED)
-    world.provider.fail_status = True
+    world.provider.fail_cancel = True
 
     result = await world.reconcile()
 

@@ -1,12 +1,13 @@
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 _DEFAULT_SECRET_KEY = "dev-change-me-in-production-32-chars-minimum"
 _DEFAULT_CLEANUP_TOKEN = "dev-cleanup-token-change-me"
@@ -21,10 +22,17 @@ class Settings(BaseSettings):
     )
 
     # Application
-    app_env: Literal["development", "staging", "production", "test"] = "development"
+    app_env: Literal["development", "demo", "staging", "production", "test"] = "development"
     app_debug: bool = False
     app_base_url: str = "http://localhost:8000"
     frontend_base_url: str = "http://localhost:5173"
+    # Set by Render.com; used as the public URL when the two above were not configured.
+    render_external_url: str = ""
+    # Folder with the built React app. When it exists the API also serves the website.
+    frontend_dist_dir: str = str(PROJECT_ROOT / "frontend" / "dist")
+    serve_frontend: bool = False
+    # Runs reconcile/cleanup inside the API process. 0 = off (use the scripts with a cron).
+    maintenance_interval_seconds: int = 0
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
     # Database (PostgreSQL 16 local / Neon Free; SQLite allowed for unit tests)
@@ -41,10 +49,22 @@ class Settings(BaseSettings):
     # Proxy & Abuse Protection
     trust_proxy_headers: bool = False
     trusted_proxy_ips: str = ""
+    # Header a trusted CDN always overwrites with the visitor's IP (e.g. cf-connecting-ip).
+    client_ip_header: str = ""
     turnstile_secret_key: str = ""
     # Comma-separated keys (minimum 24 characters) accepted from the Blender add-on.
     # These only bypass Turnstile; normal per-IP job creation limits still apply.
     addon_api_keys: str = ""
+
+    # Public demo (APP_ENV=demo): simulated Pix, sample scenes, throwaway accounts
+    demo_scenes_dir: str = str(BACKEND_ROOT / "demo" / "scenes")
+    demo_welcome_credits_centavos: int = 5000
+    demo_sessions_per_hour_per_ip: int = 20
+    demo_replay_frame_seconds: float = 0.25
+    # Where uploads really render: "" (uploads off), "modal" or "http".
+    demo_upload_render_provider: str = ""
+    # Address the in-process replay worker uses to reach this API.
+    demo_internal_base_url: str = "http://127.0.0.1:8000"
 
     # Storage
     storage_provider: Literal["local", "r2"] = "local"
@@ -134,7 +154,7 @@ class Settings(BaseSettings):
     max_upload_size_bytes: int = 1_073_741_824
 
     # Email & Order Recovery (Frente A)
-    email_provider: Literal["dev", "resend", "smtp"] = "dev"
+    email_provider: Literal["dev", "none", "resend", "smtp"] = "dev"
     email_from: str = "RenderFarm <no-reply@renderfarm.local>"
     dev_emails_path: str = ""
     resend_api_key: str = ""
@@ -193,6 +213,43 @@ class Settings(BaseSettings):
                 )
             )
         return url
+
+    @model_validator(mode="after")
+    def use_platform_url(self) -> Self:
+        """Fill the public URLs from the hosting platform unless they were set explicitly."""
+        public_url = self.render_external_url.strip().rstrip("/")
+        if public_url:
+            for name in ("app_base_url", "frontend_base_url", "cors_origins"):
+                if name not in self.model_fields_set:
+                    setattr(self, name, public_url)
+        return self
+
+    @property
+    def is_demo(self) -> bool:
+        return self.app_env == "demo"
+
+    @property
+    def uploads_enabled(self) -> bool:
+        return not self.is_demo or bool(self.demo_upload_render_provider.strip())
+
+    @property
+    def cookie_secure(self) -> bool:
+        return self.app_env in {"staging", "production"} or (
+            self.is_demo and self.app_base_url.lower().startswith("https://")
+        )
+
+    @property
+    def gpu_second_price_brl(self) -> float:
+        """What the customer pays per GPU second, margins included."""
+        if self.gpu_rate_per_second_brl:
+            return self.gpu_rate_per_second_brl
+        return (
+            self.provider_hourly_usd
+            / 3600
+            * self.usd_to_brl_rate
+            * self.pricing_safety_margin
+            * self.pricing_commercial_margin
+        )
 
     @property
     def effective_min_job_cents(self) -> int:
@@ -270,8 +327,37 @@ class Settings(BaseSettings):
             return self.modal_gpu_hourly_usd_l4
         return self.provider_hourly_usd
 
+    def _validate_demo(self) -> None:
+        """A public demo must be unable to touch real money, real inboxes, or run strangers' files.
+
+        Blender files can carry scripts, so uploads never render on the web server itself.
+        """
+        errors: list[str] = []
+        if self.secret_key == _DEFAULT_SECRET_KEY or len(self.secret_key.strip()) < 32:
+            errors.append("SECRET_KEY precisa ter um valor aleatório de no mínimo 32 caracteres.")
+        if (
+            self.internal_cleanup_token == _DEFAULT_CLEANUP_TOKEN
+            or len(self.internal_cleanup_token.strip()) < 24
+        ):
+            errors.append("INTERNAL_CLEANUP_TOKEN precisa ter no mínimo 24 caracteres.")
+        if self.payment_gateway != "mock":
+            errors.append("PAYMENT_GATEWAY precisa ser 'mock' em APP_ENV=demo.")
+        if self.email_provider != "none":
+            errors.append("EMAIL_PROVIDER precisa ser 'none' em APP_ENV=demo.")
+        if self.render_provider != "replay":
+            errors.append("RENDER_PROVIDER precisa ser 'replay' em APP_ENV=demo.")
+        if self.demo_upload_render_provider.strip().lower() not in {"", "modal", "http"}:
+            errors.append("DEMO_UPLOAD_RENDER_PROVIDER aceita apenas '', 'modal' ou 'http'.")
+        if not self.is_rate_limit_active:
+            errors.append("Rate limit não pode ficar desativado em APP_ENV=demo.")
+        if errors:
+            raise RuntimeError("Configuração de demo inválida: " + " ".join(errors))
+
     def validate_runtime_security(self) -> None:
         """Fail-fast startup guard preventing insecure defaults in staging/production."""
+        if self.is_demo:
+            self._validate_demo()
+            return
         if self.app_env not in {"staging", "production"}:
             return
 

@@ -4,6 +4,7 @@ from uuid import UUID
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator
 
+from app.schemas.auth import normalize_and_validate_email
 from app.schemas.payment import PixPaymentResponse
 
 
@@ -19,10 +20,7 @@ class CreateJobRequest(BaseModel):
     @field_validator("customer_email")
     @classmethod
     def validate_email_format(cls, value: str) -> str:
-        email = value.strip().lower()
-        if "@" not in email or "." not in email.split("@")[-1]:
-            raise ValueError("Informe um endereço de e-mail válido.")
-        return email
+        return normalize_and_validate_email(value)
 
 
 class PresignedUploadSchema(BaseModel):
@@ -71,6 +69,7 @@ class JobFrameResponse(BaseModel):
     is_sample: bool
     pure_render_sec: float | None = None
     watermarked_url: str | None = None
+    image_url: str | None = None
 
 
 class JobDetailResponse(BaseModel):
@@ -94,5 +93,6 @@ class JobDetailResponse(BaseModel):
     expires_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
+    is_sample: bool = False
     frames: list[JobFrameResponse] = Field(default_factory=list)
     latest_payment: PixPaymentResponse | None = None

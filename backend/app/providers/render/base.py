@@ -56,6 +56,8 @@ class WorkerRenderPayload:
     output_zip_upload_url: str | None = None
     strict_gpu: bool = False
     max_output_zip_bytes: int = 4_800_000_000
+    # Only the demo's replay provider reads this; other workers ignore it.
+    sample_scene_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

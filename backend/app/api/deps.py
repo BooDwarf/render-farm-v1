@@ -130,6 +130,14 @@ def get_addon_api_key(
 AddonApiKeyDep = Annotated[str | None, Depends(get_addon_api_key)]
 
 
+def require_email_enabled(settings: SettingsDep) -> None:
+    if settings.is_demo:
+        raise HTTPException(
+            status_code=403,
+            detail="A demonstração não envia e-mails. Use o botão de conta demo.",
+        )
+
+
 async def get_optional_current_user(
     request: Request,
     session: DBSessionDep,
@@ -159,10 +167,22 @@ async def get_current_user(user: OptionalCurrentUserDep) -> User:
 CurrentUserDep = Annotated[User, Depends(get_current_user)]
 
 
-async def get_current_admin(user: OptionalCurrentUserDep, settings: SettingsDep) -> User:
-    """Require an authenticated rf_session whose e-mail exactly matches ADMIN_EMAILS."""
+async def get_current_admin(
+    request: Request, user: OptionalCurrentUserDep, settings: SettingsDep
+) -> User:
+    """Require an authenticated rf_session whose e-mail exactly matches ADMIN_EMAILS.
+
+    In the demo any visitor may look at the panel (every account there is fictitious), but only
+    with GET: actions stay reserved to ADMIN_EMAILS.
+    """
     if user is None:
         raise HTTPException(status_code=404, detail="Operação administrativa não encontrada.")
+    if settings.is_demo:
+        if request.method == "GET":
+            return user
+        raise HTTPException(
+            status_code=403, detail="Na demonstração o painel administrativo é somente leitura."
+        )
     admin_emails = settings.admin_emails_set
     if not admin_emails or user.email.strip().lower() not in admin_emails:
         raise HTTPException(status_code=403, detail="Acesso administrativo negado.")

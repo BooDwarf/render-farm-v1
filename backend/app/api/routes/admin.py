@@ -227,7 +227,11 @@ async def admin_jobs(
             id=job.id,
             user_id=job.user_id,
             user_email=user_email,
-            original_filename=job.original_filename,
+            original_filename=(
+                "arquivo-do-visitante.blend"
+                if settings.is_demo and job.sample_scene_id is None
+                else job.original_filename
+            ),
             status=job.status,
             quoted_price_centavos=job.quoted_price_cents,
             estimated_gpu_seconds=job.estimated_total_gpu_sec,

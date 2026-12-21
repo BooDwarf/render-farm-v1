@@ -633,6 +633,18 @@ class CreditService:
             await self.session.rollback()
             return None
 
+    async def grant_demo_credits(self, user_id: UUID) -> None:
+        """Give a new demo visitor play money. The caller commits."""
+        if not self.settings.is_demo:
+            raise DomainError("Créditos de demonstração existem apenas em APP_ENV=demo.")
+        await self._apply_ledger_entry_in_tx(
+            user_id=user_id,
+            entry_type=CreditLedgerEntryType.DEMO_GRANT.value,
+            amount_centavos=int(self.settings.demo_welcome_credits_centavos),
+            idempotency_key=f"demo-grant:{user_id}",
+            description="Créditos fictícios da demonstração",
+        )
+
     async def adjust_credits_admin(
         self,
         *,

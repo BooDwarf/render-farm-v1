@@ -27,7 +27,7 @@ def _resolve_gateway_for_webhook(
     if normalized == "mercadopago":
         return MercadoPagoPixGateway(settings)
     if normalized == "mock":
-        if settings.app_env == "production":
+        if not settings.mock_payments_allowed:
             raise HTTPException(status_code=404, detail="Mock gateway disabled in production.")
         return MockPixGateway(settings)
     raise HTTPException(status_code=404, detail=f"Gateway '{gateway_name}' não suportado.")

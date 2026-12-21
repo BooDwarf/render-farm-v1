@@ -164,6 +164,7 @@ class JobService:
         file_size_bytes: int,
         client_ip: str | None = None,
         user_id: uuid.UUID | None = None,
+        sample_scene_id: str | None = None,
     ) -> tuple[RenderJob, str, PresignedUrl]:
         safe_filename = sanitize_and_validate_filename(original_filename)
         validate_file_size(
@@ -193,6 +194,7 @@ class JobService:
             original_filename=safe_filename,
             file_size_bytes=file_size_bytes,
             r2_input_key=r2_input_key,
+            sample_scene_id=sample_scene_id,
             expires_at=expires_at,
         )
         await self.jobs.create(job)
@@ -654,6 +656,7 @@ class JobService:
             frames=frame_specs,
             strict_gpu=provider_caps.strict_gpu,
             max_output_zip_bytes=self.settings.max_output_zip_bytes,
+            sample_scene_id=job.sample_scene_id,
         )
 
     async def _build_full_render_payload(
@@ -739,6 +742,7 @@ class JobService:
             output_zip_upload_url=zip_upload.url,
             strict_gpu=provider_caps.strict_gpu,
             max_output_zip_bytes=self.settings.max_output_zip_bytes,
+            sample_scene_id=job.sample_scene_id,
         )
 
     async def handle_worker_frame_callback(

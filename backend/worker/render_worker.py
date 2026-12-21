@@ -21,6 +21,7 @@ import time
 import zipfile
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -347,6 +348,29 @@ def _terminate_process(proc: subprocess.Popen) -> None:
             logger.exception("Failed to kill batch render process")
 
 
+class RenderCancelled(Exception):
+    """The job was cancelled from outside; Blender was stopped and nothing else is reported."""
+
+
+def _stop_when_cancelled(proc: subprocess.Popen, cancel_event: threading.Event | None) -> None:
+    """Watch `cancel_event` in the background and stop Blender as soon as it is set."""
+    if cancel_event is None:
+        return
+
+    def _watch() -> None:
+        while proc.poll() is None:
+            if cancel_event.wait(0.5):
+                _terminate_process(proc)
+                return
+
+    threading.Thread(target=_watch, daemon=True).start()
+
+
+def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise RenderCancelled
+
+
 def run_batch_render(
     command: list[str],
     *,
@@ -354,6 +378,7 @@ def run_batch_render(
     timeout_sec: float,
     on_frame: Callable[[BatchFrameEvent], None] | None = None,
     deadline_monotonic: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> BatchRunResult:
     """Run one persistent Blender process and stream per-frame sentinels.
 
@@ -378,6 +403,7 @@ def run_batch_render(
         text=True,
         bufsize=1,
     )
+    _stop_when_cancelled(proc, cancel_event)
 
     # Watchdog: a silent Blender (long frame, no stdout) must still be killed
     # exactly at the budget/timeout, otherwise overdraft > 0.
@@ -473,6 +499,7 @@ def _default_blender_runner(
     timeout_sec: float,
     output_dir: Path,
     frame_number: int,
+    cancel_event: threading.Event | None = None,
 ) -> BlenderFrameRunResult:
     started = time.monotonic()
     proc = subprocess.Popen(
@@ -483,6 +510,7 @@ def _default_blender_runner(
         encoding="utf-8",
         errors="replace",
     )
+    _stop_when_cancelled(proc, cancel_event)
     try:
         stdout, stderr = proc.communicate(timeout=max(0.5, timeout_sec))
         wall_sec = round(time.monotonic() - started, 4)
@@ -899,8 +927,13 @@ def execute_worker_payload(
     batch_runner: BatchRunner | None = None,
     http_retries: int = 3,
     http_backoff_sec: float = 0.5,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Execute a preview or full render job payload using only presigned URLs."""
+    """Execute a preview or full render job payload using only presigned URLs.
+
+    Setting `cancel_event` stops Blender and returns the outcome CANCELLED without a
+    completion callback: whoever cancelled already knows and has settled the job.
+    """
     job_id = str(payload["job_id"])
     mode = str(payload["mode"])  # "preview" | "full"
     blender_executable = str(payload.get("blender_executable", "blender"))
@@ -919,6 +952,11 @@ def execute_worker_payload(
 
     owns_client = http_client is None
     client = http_client or httpx.Client(follow_redirects=True)
+
+    if cancel_event is not None:
+        if blender_runner is _default_blender_runner:
+            batch_runner = batch_runner or partial(run_batch_render, cancel_event=cancel_event)
+        blender_runner = partial(blender_runner, cancel_event=cancel_event)
 
     active_devices = device_fallback_chain(preferred_device, strict_gpu=strict_gpu)
     used_device = active_devices[0]
@@ -1094,6 +1132,7 @@ def execute_worker_payload(
                             on_frame=_on_batch_frame,
                             deadline_monotonic=render_clock_start + budget_limit_sec,
                         )
+                        _raise_if_cancelled(cancel_event)
 
                         if batch_result.budget_exhausted or batch_result.timed_out:
                             break
@@ -1293,6 +1332,7 @@ def execute_worker_payload(
                     remaining_sec=remaining_sec,
                     blender_runner=blender_runner,
                 )
+                _raise_if_cancelled(cancel_event)
                 used_device = chosen_device
                 if chosen_device in active_devices:
                     active_devices = active_devices[active_devices.index(chosen_device) :]
@@ -1410,6 +1450,8 @@ def execute_worker_payload(
                 )
                 rendered_frames_count += 1
 
+            _raise_if_cancelled(cancel_event)
+
             # Finalize job
             output_zip_key: str | None = None
             if mode == "full":
@@ -1458,6 +1500,16 @@ def execute_worker_payload(
                 "output_zip_key": output_zip_key,
                 "device_used": used_device,
             }
+    except RenderCancelled:
+        logger.info("Job %s cancelled; Blender was stopped.", job_id)
+        return {
+            "outcome": "CANCELLED",
+            "rendered_frames": rendered_frames_count,
+            "reused_frames": reused_frames_count,
+            "pure_render_sec_list": pure_times,
+            "per_frame_overhead_sec_list": overhead_times,
+            "device_used": used_device,
+        }
     except Exception as exc:
         logger.exception("Unexpected worker error for job %s", job_id)
         try:

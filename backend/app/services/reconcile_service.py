@@ -177,10 +177,7 @@ class ReconcileService:
         if not job.provider_job_id:
             return
         try:
-            status = await self.render_provider.get_status(job.provider_job_id)
-            if status.state in {"QUEUED", "RUNNING", "UNKNOWN"} and (
-                await self.render_provider.cancel(job.provider_job_id)
-            ):
+            if await self.render_provider.cancel(job.provider_job_id):
                 result.cancelled_provider_jobs += 1
         except Exception:
             logger.warning(

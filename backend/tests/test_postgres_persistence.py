@@ -152,10 +152,11 @@ async def test_postgresql_real_jsonb_locks_and_idempotency_constraints() -> None
             )
             session.add(good_user)
             await session.commit()
+            good_user_id = good_user.id
 
             session.add(
                 CreditLedgerEntry(
-                    user_id=good_user.id,
+                    user_id=good_user_id,
                     entry_type=CreditLedgerEntryType.JOB_HOLD.value,
                     amount_centavos=-490,
                     balance_after_centavos=510,
@@ -166,7 +167,7 @@ async def test_postgresql_real_jsonb_locks_and_idempotency_constraints() -> None
             await session.commit()
             session.add(
                 CreditLedgerEntry(
-                    user_id=good_user.id,
+                    user_id=good_user_id,
                     entry_type=CreditLedgerEntryType.JOB_HOLD.value,
                     amount_centavos=-490,
                     balance_after_centavos=20,
@@ -180,7 +181,7 @@ async def test_postgresql_real_jsonb_locks_and_idempotency_constraints() -> None
 
             await session.execute(
                 text("DELETE FROM users WHERE id = :uid"),
-                {"uid": good_user.id},
+                {"uid": good_user_id},
             )
             await session.commit()
     finally:

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 
-from app.api.deps import DBSessionDep, EmailProviderDep, SettingsDep
+from app.api.deps import DBSessionDep, EmailProviderDep, SettingsDep, require_email_enabled
 from app.api.routes.jobs import extract_client_ip
 from app.schemas.recovery import (
     RecoveryExchangePayload,
@@ -31,7 +31,11 @@ def _get_rate_limiter(request: Request, settings: SettingsDep) -> RecoveryRateLi
     return limiter
 
 
-@router.post("/request-email", response_model=RecoveryRequestEmailResponse)
+@router.post(
+    "/request-email",
+    response_model=RecoveryRequestEmailResponse,
+    dependencies=[Depends(require_email_enabled)],
+)
 async def request_recovery_email(
     payload: RecoveryRequestEmailPayload,
     request: Request,

@@ -4,7 +4,7 @@ from uuid import UUID
 from pydantic import AliasChoices, BaseModel, Field, field_validator
 
 
-def _normalize_and_validate_email(value: str) -> str:
+def normalize_and_validate_email(value: str) -> str:
     cleaned = value.strip().lower()
     parts = cleaned.split("@")
     if (
@@ -28,7 +28,7 @@ class RequestOtpPayload(BaseModel):
     @field_validator("email")
     @classmethod
     def validate_email(cls, value: str) -> str:
-        return _normalize_and_validate_email(value)
+        return normalize_and_validate_email(value)
 
 
 class RequestOtpResponse(BaseModel):
@@ -48,7 +48,7 @@ class VerifyOtpPayload(BaseModel):
     @field_validator("email")
     @classmethod
     def validate_email(cls, value: str) -> str:
-        return _normalize_and_validate_email(value)
+        return normalize_and_validate_email(value)
 
     @field_validator("code")
     @classmethod

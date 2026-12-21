@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.security import generate_access_token, hash_token
-from app.db.models import RecoveryToken, RenderJob
+from app.db.models import PaymentMethod, RecoveryToken, RenderJob
 from app.db.repositories import RecoveryTokenRepository
 from app.providers.email.base import EmailProvider
 from app.providers.factory import create_email_provider
@@ -38,7 +38,7 @@ def format_brl_from_cents(cents: int | None) -> str:
 
 def format_datetime_brt(dt: datetime | None) -> str:
     if dt is None:
-        return "em até 24 horas"
+        return "em breve"
     aware = dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
     brt = aware.astimezone(_BRT_TZ)
     return brt.strftime("%d/%m/%Y às %H:%M (BRT)")
@@ -168,19 +168,23 @@ class EmailNotificationService:
             price_str = format_brl_from_cents(job.quoted_price_cents)
             short_id = str(job.id)[:8]
 
+            paid_with_credits = job.payment_method == PaymentMethod.CREDITS.value
+            method = "em créditos" if paid_with_credits else "via Pix"
+            retention = f"{self.settings.job_expiration_hours} horas"
+
             subject = f"Pagamento confirmado — pedido {short_id} ({job.original_filename})"
             text_body = (
-                f"Recebemos seu pagamento Pix ({price_str}) para {job.original_filename}.\n\n"
+                f"Recebemos seu pagamento {method} ({price_str}) para {job.original_filename}.\n\n"
                 "Seu render em Cycles entrou em processamento. Você pode fechar o navegador "
                 "e acompanhar o progresso a qualquer momento pelo link abaixo:\n"
                 f"{link}\n\n"
                 "Aviso importante: os arquivos enviados e os quadros finais ficam disponíveis "
-                "por 24 horas após a conclusão do render."
+                f"por {retention} após a conclusão do render."
             )
             html_body = _render_html_shell(
                 title="Pagamento confirmado",
                 body_paragraphs=[
-                    f"Recebemos seu pagamento Pix (<strong>{html.escape(price_str)}</strong>) "
+                    f"Recebemos seu pagamento {method} (<strong>{html.escape(price_str)}</strong>) "
                     f"para o arquivo <code>{safe_name}</code> (pedido <code>{short_id}</code>).",
                     "Seu render em Cycles foi enviado para processamento. Você pode acompanhar "
                     "o andamento em qualquer dispositivo pelo link abaixo.",
@@ -189,7 +193,7 @@ class EmailNotificationService:
                 cta_url=link,
                 footer_note=(
                     "Os arquivos enviados e os quadros gerados são excluídos automaticamente "
-                    "24 horas após a conclusão do render."
+                    f"{retention} após a conclusão do render."
                 ),
             )
             return await self._send_with_retry(
@@ -225,7 +229,7 @@ class EmailNotificationService:
                     f"(pedido <code>{short_id}</code>) "
                     "estão prontos para download em arquivo <code>.zip</code>.",
                     f"Os arquivos ficam disponíveis até <strong>{html.escape(exp_str)}</strong> "
-                    "e são excluídos automaticamente após 24 horas.",
+                    "e são excluídos automaticamente depois disso.",
                 ],
                 cta_label="Abrir pedido e baixar .zip",
                 cta_url=link,
@@ -292,7 +296,7 @@ class EmailNotificationService:
                 ],
                 cta_label=cta_label,
                 cta_url=link,
-                footer_note="Os arquivos preservados são removidos automaticamente após 24 horas.",
+                footer_note="Os arquivos preservados são apagados automaticamente ao fim do prazo.",
             )
             return await self._send_with_retry(
                 to_email=job.customer_email,

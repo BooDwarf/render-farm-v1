@@ -152,7 +152,8 @@ class RecoveryService:
             cta_label="Retomar meus pedidos",
             cta_url=recovery_url,
             footer_note=(
-                "Arquivos enviados e quadros finais são removidos automaticamente 24 horas "
+                "Arquivos enviados e quadros finais são removidos automaticamente "
+                f"{self.settings.job_expiration_hours} horas "
                 "após a conclusão do render. Se você não solicitou este acesso, "
                 "ignore esta mensagem."
             ),

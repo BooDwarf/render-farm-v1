@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Depends, Request, Response
 
-from app.api.deps import CurrentUserDep, DBSessionDep, EmailProviderDep, SettingsDep
+from app.api.deps import (
+    CurrentUserDep,
+    DBSessionDep,
+    EmailProviderDep,
+    SettingsDep,
+    require_email_enabled,
+)
 from app.api.routes.jobs import extract_client_ip
 from app.schemas.auth import (
     LogoutResponse,
@@ -32,7 +38,11 @@ def _get_otp_rate_limiter(request: Request, settings: SettingsDep) -> RecoveryRa
     return limiter
 
 
-@router.post("/request-otp", response_model=RequestOtpResponse)
+@router.post(
+    "/request-otp",
+    response_model=RequestOtpResponse,
+    dependencies=[Depends(require_email_enabled)],
+)
 async def request_otp(
     payload: RequestOtpPayload,
     request: Request,
@@ -85,7 +95,7 @@ async def verify_otp(
         value=result.raw_session_token,
         httponly=True,
         samesite="lax",
-        secure=(settings.app_env in {"staging", "production"}),
+        secure=settings.cookie_secure,
         path="/",
         max_age=max(1, int(settings.auth_session_ttl_days)) * 86400,
     )
