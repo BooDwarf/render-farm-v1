@@ -1,16 +1,25 @@
+import hmac
 import logging
 from uuid import UUID
 
 from fastapi import APIRouter, Request
 
 from app.api.deps import (
+    AddonApiKeyDep,
+    CurrentUserDep,
+    DBSessionDep,
+    EmailProviderDep,
     JobAccessTokenDep,
     JobServiceDep,
+    OptionalCurrentUserDep,
+    PaymentGatewayDep,
     PaymentServiceDep,
     SettingsDep,
     StorageDep,
 )
 from app.core.config import Settings
+from app.db.models import JobStatus
+from app.schemas.credits import PayWithCreditsResponse
 from app.schemas.job import (
     ConfirmUploadResponse,
     CreateJobRequest,
@@ -22,6 +31,7 @@ from app.schemas.job import (
     StartPreviewResponse,
 )
 from app.schemas.payment import PaymentSyncResponse, PixPaymentResponse
+from app.services.credit_service import CreditService
 from app.services.payment_service import should_auto_poll_payment
 from app.services.rate_limit_service import verify_turnstile_token
 
@@ -52,24 +62,42 @@ def extract_client_ip(request: Request, settings: Settings) -> str | None:
     return peer_ip
 
 
+def is_trusted_addon_key(provided: str | None, settings: Settings) -> bool:
+    """Constant-time match of an X-RenderFarm-Addon-Key against configured add-on keys."""
+    if not provided:
+        return False
+    matched = False
+    for expected in settings.addon_api_keys_set:
+        # Compare against every key so timing does not reveal which entry matched
+        if hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+            matched = True
+    return matched
+
+
 @router.post("", response_model=CreateJobResponse, status_code=201)
 async def create_job(
     payload: CreateJobRequest,
     request: Request,
     service: JobServiceDep,
     settings: SettingsDep,
+    current_user: OptionalCurrentUserDep,
+    addon_api_key: AddonApiKeyDep,
 ) -> CreateJobResponse:
     client_ip = extract_client_ip(request, settings)
-    await verify_turnstile_token(
-        token=payload.cf_turnstile_token,
-        remote_ip=client_ip,
-        settings=settings,
-    )
+    if is_trusted_addon_key(addon_api_key, settings):
+        logger.info("Job creation authenticated via Blender add-on key (Turnstile skipped)")
+    else:
+        await verify_turnstile_token(
+            token=payload.cf_turnstile_token,
+            remote_ip=client_ip,
+            settings=settings,
+        )
     job, raw_token, presigned = await service.create_job(
         customer_email=payload.customer_email,
         original_filename=payload.original_filename,
         file_size_bytes=payload.file_size_bytes,
         client_ip=client_ip,
+        user_id=current_user.id if current_user is not None else None,
     )
     assert job.expires_at is not None
     return CreateJobResponse(
@@ -93,8 +121,13 @@ async def confirm_upload(
     job_id: UUID,
     access_token: JobAccessTokenDep,
     service: JobServiceDep,
+    current_user: OptionalCurrentUserDep,
 ) -> ConfirmUploadResponse:
-    job, compression = await service.confirm_upload(job_id, access_token)
+    job, compression = await service.confirm_upload(
+        job_id,
+        access_token,
+        current_user_id=current_user.id if current_user is not None else None,
+    )
     return ConfirmUploadResponse(
         job_id=job.id,
         status=job.status,
@@ -108,8 +141,13 @@ async def inspect_job(
     job_id: UUID,
     access_token: JobAccessTokenDep,
     service: JobServiceDep,
+    current_user: OptionalCurrentUserDep,
 ) -> InspectJobResponse:
-    job, evaluation = await service.inspect_job(job_id, access_token)
+    job, evaluation = await service.inspect_job(
+        job_id,
+        access_token,
+        current_user_id=current_user.id if current_user is not None else None,
+    )
     return InspectJobResponse(
         job_id=job.id,
         status=job.status,
@@ -126,11 +164,13 @@ async def start_preview(
     access_token: JobAccessTokenDep,
     service: JobServiceDep,
     settings: SettingsDep,
+    current_user: OptionalCurrentUserDep,
 ) -> StartPreviewResponse:
     job = await service.start_preview(
         job_id,
         access_token,
         client_ip=extract_client_ip(request, settings),
+        current_user_id=current_user.id if current_user is not None else None,
     )
     return StartPreviewResponse(
         job_id=job.id,
@@ -146,8 +186,13 @@ async def create_pix_payment(
     job_id: UUID,
     access_token: JobAccessTokenDep,
     payment_service: PaymentServiceDep,
+    current_user: OptionalCurrentUserDep,
 ) -> PixPaymentResponse:
-    payment = await payment_service.create_pix_payment(job_id, access_token)
+    payment = await payment_service.create_pix_payment(
+        job_id,
+        access_token,
+        current_user_id=current_user.id if current_user is not None else None,
+    )
     return PixPaymentResponse(
         payment_id=payment.id,
         job_id=payment.job_id,
@@ -162,13 +207,51 @@ async def create_pix_payment(
     )
 
 
+@router.post("/{job_id}/pay-with-credits", response_model=PayWithCreditsResponse)
+async def pay_job_with_credits(
+    job_id: UUID,
+    current_user: CurrentUserDep,
+    access_token: JobAccessTokenDep,
+    session: DBSessionDep,
+    settings: SettingsDep,
+    gateway: PaymentGatewayDep,
+    job_service: JobServiceDep,
+    email_provider: EmailProviderDep,
+) -> PayWithCreditsResponse:
+    credit_service = CreditService(
+        session=session,
+        settings=settings,
+        gateway=gateway,
+        job_service=job_service,
+        email_provider=email_provider,
+    )
+    res = await credit_service.hold_job_credits(
+        job_id=job_id,
+        user=current_user,
+        access_token=access_token,
+    )
+    return PayWithCreditsResponse(
+        job_id=res.job.id,
+        job_status=res.job.status,
+        payment_method=res.job.payment_method or "credits",
+        debited_centavos=res.debited_centavos,
+        balance_after_centavos=res.balance_after_centavos,
+        dispatched=res.dispatched,
+    )
+
+
 @router.post("/{job_id}/payments/sync", response_model=PaymentSyncResponse)
 async def sync_pix_payment(
     job_id: UUID,
     access_token: JobAccessTokenDep,
     payment_service: PaymentServiceDep,
+    current_user: OptionalCurrentUserDep,
 ) -> PaymentSyncResponse:
-    result = await payment_service.sync_job_payment(job_id, access_token)
+    result = await payment_service.sync_job_payment(
+        job_id,
+        access_token,
+        current_user_id=current_user.id if current_user is not None else None,
+    )
     return PaymentSyncResponse(
         job_id=result.job.id,
         job_status=result.job.status,
@@ -183,9 +266,14 @@ async def mock_approve_pix_payment(
     job_id: UUID,
     access_token: JobAccessTokenDep,
     payment_service: PaymentServiceDep,
+    current_user: OptionalCurrentUserDep,
 ) -> PaymentSyncResponse:
     """Dev-only endpoint (PAYMENT_GATEWAY=mock, non-prod) to simulate Pix approval."""
-    result = await payment_service.mock_approve_payment_dev_only(job_id, access_token)
+    result = await payment_service.mock_approve_payment_dev_only(
+        job_id,
+        access_token,
+        current_user_id=current_user.id if current_user is not None else None,
+    )
     return PaymentSyncResponse(
         job_id=result.job.id,
         job_status=result.job.status,
@@ -202,23 +290,40 @@ async def get_job(
     service: JobServiceDep,
     payment_service: PaymentServiceDep,
     storage: StorageDep,
+    current_user: OptionalCurrentUserDep,
 ) -> JobDetailResponse:
-    job = await service.get_authorized_job(job_id, access_token, with_relations=True)
+    user_id = current_user.id if current_user is not None else None
+    job = await service.get_authorized_job(
+        job_id,
+        access_token,
+        current_user_id=user_id,
+        with_relations=True,
+    )
 
     # Active polling fallback if AWAITING_PAYMENT for >15s without webhook arrival
     latest_payment = job.payments[-1] if job.payments else None
     if should_auto_poll_payment(job, latest_payment):
         try:
-            await payment_service.sync_job_payment(job.id, access_token)
-            job = await service.get_authorized_job(job_id, access_token, with_relations=True)
+            await payment_service.sync_job_payment(
+                job.id,
+                access_token,
+                current_user_id=user_id,
+            )
+            job = await service.get_authorized_job(
+                job_id,
+                access_token,
+                current_user_id=user_id,
+                with_relations=True,
+            )
             latest_payment = job.payments[-1] if job.payments else None
         except Exception:
             logger.warning("Active payment polling failed transiently for job %s", job.id)
 
+    is_expired = job.status == JobStatus.EXPIRED.value
     frame_items: list[JobFrameResponse] = []
     for frame in job.frames:
         watermarked_url: str | None = None
-        if frame.r2_watermarked_key:
+        if frame.r2_watermarked_key and not is_expired:
             signed = await storage.generate_presigned_download_url(frame.r2_watermarked_key)
             watermarked_url = signed.url
         frame_items.append(
@@ -232,7 +337,7 @@ async def get_job(
         )
 
     output_download_url: str | None = None
-    if job.r2_output_key:
+    if job.r2_output_key and not is_expired:
         dl = await storage.generate_presigned_download_url(
             job.r2_output_key,
             download_filename=f"render_{job.id}.zip",
@@ -271,6 +376,7 @@ async def get_job(
         quoted_price_cents=job.quoted_price_cents,
         max_budget_sec=job.max_budget_sec,
         provider_name=job.provider_name,
+        payment_method=job.payment_method,
         output_download_url=output_download_url,
         error_message=job.error_message,
         expires_at=job.expires_at,

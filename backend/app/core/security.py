@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import ipaddress
 import secrets
 import time
 from uuid import UUID
@@ -28,6 +29,40 @@ def hash_client_ip(ip_address: str, secret_key: str) -> str:
         ip_address.strip().encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
+
+
+def generate_otp_code() -> str:
+    """Generate a CSPRNG 6-digit numeric OTP code (000000-999999)."""
+    return f"{secrets.randbelow(1_000_000):06d}"
+
+
+def hash_otp_code(email: str, code: str, secret_key: str) -> str:
+    """Compute HMAC-SHA256 of normalized `email:code` keyed by SECRET_KEY."""
+    payload = f"{email.strip().lower()}:{code.strip()}"
+    return hmac.new(
+        secret_key.encode("utf-8"),
+        payload.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def verify_otp_hash(email: str, code: str, expected_hash: str, secret_key: str) -> bool:
+    """Constant-time verification of a 6-digit OTP code against its HMAC-SHA256 hash."""
+    computed = hash_otp_code(email, code, secret_key)
+    return hmac.compare_digest(computed, expected_hash)
+
+
+def extract_ip_prefix(ip_address: str | None) -> str | None:
+    """Truncate an IP to a privacy-preserving network prefix (/24 IPv4, /48 IPv6)."""
+    if not ip_address or not ip_address.strip():
+        return None
+    try:
+        addr = ipaddress.ip_address(ip_address.strip())
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv4Address):
+        return str(ipaddress.ip_network(f"{addr}/24", strict=False))
+    return str(ipaddress.ip_network(f"{addr}/48", strict=False))
 
 
 def create_worker_callback_token(

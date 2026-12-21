@@ -282,7 +282,7 @@ export function DevPreviewPage() {
       <PageShell mobileBar={mobileBar}>
         <JobStatusView
           job={job}
-          shareUrl={`${window.location.origin}/jobs/${job.id}?token=exemplo`}
+          shareUrl={`${window.location.origin}/jobs/${job.id}#token=exemplo`}
           onStartNewUpload={() => navigate("/")}
         />
       </PageShell>
@@ -312,7 +312,7 @@ export function DevPreviewPage() {
     <PageShell>
       <JobStatusView
         job={job}
-        shareUrl={`${window.location.origin}/jobs/${job.id}?token=exemplo`}
+        shareUrl={`${window.location.origin}/jobs/${job.id}#token=exemplo`}
         onStartNewUpload={() => navigate("/")}
       />
     </PageShell>

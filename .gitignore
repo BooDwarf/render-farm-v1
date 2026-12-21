@@ -31,3 +31,7 @@ frontend/dist/
 Thumbs.db
 .vscode/
 .idea/
+*.egg-info/
+frontend/playwright-report/
+frontend/test-results/
+frontend/e2e/.cache/

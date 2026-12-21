@@ -6,6 +6,7 @@ from fastapi import APIRouter, Header, HTTPException
 
 from app.api.deps import (
     DBSessionDep,
+    EmailProviderDep,
     JobServiceDep,
     PaymentGatewayDep,
     PaymentServiceDep,
@@ -145,6 +146,7 @@ async def trigger_reconciliation(
     payment_service: PaymentServiceDep,
     render_provider: RenderProviderDep,
     payment_gateway: PaymentGatewayDep,
+    email_provider: EmailProviderDep,
     x_internal_token: Annotated[str | None, Header(alias="X-Internal-Token")] = None,
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
 ) -> ReconcileResponse:
@@ -160,13 +162,16 @@ async def trigger_reconciliation(
         payment_service=payment_service,
         render_provider=render_provider,
         payment_gateway=payment_gateway,
+        email_provider=email_provider,
     )
     res = await service.reconcile()
     return ReconcileResponse(
         synced_payments=res.synced_payments,
+        synced_topups=res.synced_topups,
         retried_paid_dispatches=res.retried_paid_dispatches,
         failed_stuck_jobs=res.failed_stuck_jobs,
         refunded_payments=res.refunded_payments,
+        refunded_credit_jobs=res.refunded_credit_jobs,
         cancelled_provider_jobs=res.cancelled_provider_jobs,
         actions=res.actions,
     )

@@ -1,6 +1,8 @@
 import { X } from "lucide-react";
 import { useState } from "react";
+import { Link } from "react-router-dom";
 import type { JobDetail, JobFrameItem } from "../api/types";
+import { useAuth } from "../context/AuthContext";
 import { formatBrlFromCents, formatDurationSec, formatSecondsPt } from "../utils/format";
 import { Button } from "./ui/Button";
 import { KeyValueList } from "./ui/KeyValueList";
@@ -12,16 +14,21 @@ import { Stepper } from "./ui/Stepper";
 interface PreviewApprovalProps {
   job: JobDetail;
   isCreatingPix: boolean;
+  isPayingWithCredits?: boolean;
   actionError: string | null;
   onGeneratePix: () => void;
+  onPayWithCredits?: () => void;
 }
 
 export function PreviewApproval({
   job,
   isCreatingPix,
+  isPayingWithCredits = false,
   actionError,
   onGeneratePix,
+  onPayWithCredits,
 }: PreviewApprovalProps) {
+  const { user } = useAuth();
   const [zoomFrame, setZoomFrame] = useState<JobFrameItem | null>(null);
 
   const isPreviewing = job.status === "PREVIEWING";
@@ -211,18 +218,58 @@ export function PreviewApproval({
 
             <KeyValueList items={kvItems} />
 
-            <Button
-              type="button"
-              variant="primary"
-              loading={isCreatingPix}
-              onClick={onGeneratePix}
-            >
-              Aprovar e pagar com Pix
-            </Button>
+            {user &&
+            onPayWithCredits &&
+            job.quoted_price_cents != null &&
+            user.credit_balance_centavos >= job.quoted_price_cents ? (
+              <>
+                <Button
+                  type="button"
+                  variant="primary"
+                  loading={isPayingWithCredits}
+                  disabled={isCreatingPix}
+                  onClick={onPayWithCredits}
+                >
+                  Pagar com créditos ({formatBrlFromCents(job.quoted_price_cents)})
+                </Button>
+                <p className="caption">
+                  Seu saldo atual: {formatBrlFromCents(user.credit_balance_centavos)} (restará{" "}
+                  {formatBrlFromCents(user.credit_balance_centavos - job.quoted_price_cents)}).
+                </p>
+                <button
+                  type="button"
+                  className="quote__sublink"
+                  disabled={isCreatingPix || isPayingWithCredits}
+                  onClick={onGeneratePix}
+                >
+                  {isCreatingPix ? "Gerando Pix..." : "Ou pagar este pedido via Pix avulso"}
+                </button>
+              </>
+            ) : (
+              <>
+                <Button
+                  type="button"
+                  variant="primary"
+                  loading={isCreatingPix}
+                  onClick={onGeneratePix}
+                >
+                  Aprovar e pagar com Pix
+                </Button>
 
-            <p className="caption">
-              Liberação automática após o Pix. Arquivos disponíveis por 24 h.
-            </p>
+                {user ? (
+                  <p className="caption">
+                    Saldo atual: {formatBrlFromCents(user.credit_balance_centavos)}.{" "}
+                    <Link to="/conta/creditos" className="quote__inline-link">
+                      Recarregar créditos
+                    </Link>
+                  </p>
+                ) : (
+                  <p className="caption">
+                    Liberação automática após o Pix. Arquivos disponíveis por 24 h.
+                  </p>
+                )}
+              </>
+            )}
           </section>
         </aside>
       </div>

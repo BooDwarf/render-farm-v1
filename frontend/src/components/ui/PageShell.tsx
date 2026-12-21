@@ -1,12 +1,35 @@
-import { ChevronDown, X } from "lucide-react";
+import { ArrowRight, ChevronDown, LogOut, User as UserIcon, Wallet, X } from "lucide-react";
 import type { ReactNode } from "react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
-import { loadLastJobSession } from "../../api/client";
+import {
+  ApiError,
+  parseManualJobLink,
+  requestRecoveryEmail,
+  saveJobSession,
+} from "../../api/client";
+import { useAuth } from "../../context/AuthContext";
+import { formatBrlFromCents } from "../../utils/format";
+import {
+  clearRecentJobs,
+  formatJobStatusLabelPt,
+  formatTimeRemainingPt,
+  listRecentJobs,
+  RECENT_JOBS_UPDATED_EVENT,
+  type RecentJobEntry,
+} from "../../utils/recentJobs";
+import { AuthModal } from "../AuthModal";
+import {
+  isTurnstileEnabled,
+  TURNSTILE_PENDING_MESSAGE,
+  TurnstileWidget,
+  type TurnstileWidgetHandle,
+} from "../TurnstileWidget";
 import { Button } from "./Button";
 import { Input } from "./Input";
 import { KeyValueList } from "./KeyValueList";
 import { LogoMark } from "./LogoMark";
+import { Message } from "./Message";
 
 type InfoModalTab = "como-funciona" | "precos" | "duvidas" | "retomar" | null;
 
@@ -24,13 +47,78 @@ interface PageShellProps {
 export function PageShell({ children, mobileBar = null }: PageShellProps) {
   const location = useLocation();
   const navigate = useNavigate();
+  const { user, logout, openAuthModal } = useAuth();
   const [infoModal, setInfoModal] = useState<InfoModalTab>(null);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const accountMenuRef = useRef<HTMLDivElement | null>(null);
+  const [recentJobs, setRecentJobs] = useState<RecentJobEntry[]>(() => listRecentJobs());
+
+  // Email recovery state
+  const [recoveryEmail, setRecoveryEmail] = useState("");
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
+  const [recoverySuccess, setRecoverySuccess] = useState<string | null>(null);
+  const [isSendingRecovery, setIsSendingRecovery] = useState(false);
+  const [recoveryTurnstileToken, setRecoveryTurnstileToken] = useState<string | null>(null);
+  const recoveryTurnstileRef = useRef<TurnstileWidgetHandle | null>(null);
+
+  // Manual link fallback state
   const [resumeLinkInput, setResumeLinkInput] = useState("");
   const [resumeLinkError, setResumeLinkError] = useState<string | null>(null);
-  const lastJob = loadLastJobSession();
-  const resumeHref = lastJob
-    ? `/jobs/${lastJob.jobId}?token=${encodeURIComponent(lastJob.token)}`
-    : "/";
+
+  useEffect(() => {
+    const syncRecent = () => setRecentJobs(listRecentJobs());
+    window.addEventListener(RECENT_JOBS_UPDATED_EVENT, syncRecent);
+    window.addEventListener("storage", syncRecent);
+    return () => {
+      window.removeEventListener(RECENT_JOBS_UPDATED_EVENT, syncRecent);
+      window.removeEventListener("storage", syncRecent);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!infoModal) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setInfoModal(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [infoModal]);
+
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    const onOutsideClick = (event: MouseEvent) => {
+      if (accountMenuRef.current && !accountMenuRef.current.contains(event.target as Node)) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setAccountMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onOutsideClick);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onOutsideClick);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [accountMenuOpen]);
+
+  const handleLogout = async () => {
+    setAccountMenuOpen(false);
+    await logout();
+    if (location.pathname.startsWith("/conta")) {
+      navigate("/");
+    }
+  };
+
+  const openModal = (tab: Exclude<InfoModalTab, null>) => {
+    if (tab === "retomar") {
+      setRecentJobs(listRecentJobs());
+      setRecoveryError(null);
+      setRecoverySuccess(null);
+      setResumeLinkError(null);
+    }
+    setInfoModal(tab);
+  };
 
   const handleOpenSection = (tab: Exclude<InfoModalTab, null>) => (e: React.MouseEvent) => {
     if (tab === "como-funciona" && location.pathname === "/") {
@@ -42,8 +130,49 @@ export function PageShell({ children, mobileBar = null }: PageShellProps) {
       }
     }
     e.preventDefault();
-    setResumeLinkError(null);
-    setInfoModal(tab);
+    openModal(tab);
+  };
+
+  const handleOpenRecentJob = (entry: RecentJobEntry) => {
+    saveJobSession(entry.jobId, entry.accessToken);
+    setInfoModal(null);
+    navigate(`/jobs/${entry.jobId}`);
+  };
+
+  const handleClearRecent = () => {
+    clearRecentJobs();
+    setRecentJobs([]);
+  };
+
+  const handleRecoveryEmailSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRecoveryError(null);
+    setRecoverySuccess(null);
+
+    const trimmed = recoveryEmail.trim().toLowerCase();
+    if (!trimmed || !trimmed.includes("@") || !trimmed.split("@")[1]?.includes(".")) {
+      setRecoveryError("Informe um endereço de e-mail válido.");
+      return;
+    }
+    if (isTurnstileEnabled() && !recoveryTurnstileToken) {
+      setRecoveryError(TURNSTILE_PENDING_MESSAGE);
+      return;
+    }
+
+    setIsSendingRecovery(true);
+    try {
+      const res = await requestRecoveryEmail(trimmed, recoveryTurnstileToken);
+      setRecoverySuccess(res.message);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setRecoveryError(err.message);
+      } else {
+        setRecoveryError("Não foi possível enviar o link agora. Tente novamente.");
+      }
+    } finally {
+      setIsSendingRecovery(false);
+      recoveryTurnstileRef.current?.reset();
+    }
   };
 
   const handleResumeSubmit = (e: React.FormEvent) => {
@@ -51,23 +180,24 @@ export function PageShell({ children, mobileBar = null }: PageShellProps) {
     setResumeLinkError(null);
     const trimmed = resumeLinkInput.trim();
     if (!trimmed) {
-      setResumeLinkError("Cole o link do pedido enviado ao seu navegador.");
+      setResumeLinkError("Cole o link completo do pedido.");
       return;
     }
-    try {
-      const parsed = trimmed.startsWith("http")
-        ? new URL(trimmed)
-        : new URL(trimmed.startsWith("/") ? trimmed : `/${trimmed}`, window.location.origin);
-      if (!parsed.pathname.startsWith("/jobs/")) {
-        setResumeLinkError("Esse link não parece ser de um pedido válido.");
-        return;
-      }
-      setInfoModal(null);
-      setResumeLinkInput("");
-      navigate(`${parsed.pathname}${parsed.search}`);
-    } catch {
-      setResumeLinkError("Não foi possível ler o link informado.");
+    const parsed = parseManualJobLink(trimmed);
+    if (!parsed) {
+      setResumeLinkError("Esse link não parece ser de um pedido válido.");
+      return;
     }
+    if (parsed.token) {
+      saveJobSession(parsed.jobId, parsed.token);
+    }
+    setInfoModal(null);
+    setResumeLinkInput("");
+    navigate(
+      parsed.token
+        ? `/jobs/${parsed.jobId}#token=${encodeURIComponent(parsed.token)}`
+        : `/jobs/${parsed.jobId}`,
+    );
   };
 
   return (
@@ -76,8 +206,9 @@ export function PageShell({ children, mobileBar = null }: PageShellProps) {
         <div className="container header__inner">
           <Link to="/" className="brand">
             <LogoMark />
-            <span>
+            <span className="brand__wordmark">
               Render<b>Farm</b>
+              <small>Cycles sob demanda</small>
             </span>
           </Link>
 
@@ -94,21 +225,83 @@ export function PageShell({ children, mobileBar = null }: PageShellProps) {
           </nav>
 
           <div className="header__actions">
-            {lastJob ? (
-              <Link to={resumeHref} className="btn btn--ghost">
-                Retomar pedido
-              </Link>
+            {user ? (
+              <>
+                <Link to="/conta/pedidos" className="btn btn--ghost header__mobile-keep">
+                  Meus pedidos
+                </Link>
+                <Link
+                  to="/conta/creditos"
+                  className="balance-pill header__desktop-only"
+                  title="Saldo de créditos"
+                >
+                  <Wallet size={14} strokeWidth={1.6} aria-hidden="true" />
+                  <span>{formatBrlFromCents(user.credit_balance_centavos)}</span>
+                </Link>
+                <div className="account-menu header__desktop-only" ref={accountMenuRef}>
+                  <button
+                    type="button"
+                    className="btn btn--ghost account-menu__trigger"
+                    aria-expanded={accountMenuOpen}
+                    aria-haspopup="menu"
+                    onClick={() => setAccountMenuOpen((prev) => !prev)}
+                  >
+                    <UserIcon size={15} strokeWidth={1.6} aria-hidden="true" />
+                    <span className="account-menu__email">{user.email}</span>
+                    <ChevronDown size={14} strokeWidth={1.6} aria-hidden="true" />
+                  </button>
+                  {accountMenuOpen && (
+                    <div className="account-menu__panel" role="menu">
+                      <div className="account-menu__identity">
+                        <span className="label">Conta conectada</span>
+                        <strong className="mono">{user.email}</strong>
+                      </div>
+                      <Link
+                        to="/conta/pedidos"
+                        role="menuitem"
+                        className="account-menu__item"
+                        onClick={() => setAccountMenuOpen(false)}
+                      >
+                        Meus pedidos
+                      </Link>
+                      <Link
+                        to="/conta/creditos"
+                        role="menuitem"
+                        className="account-menu__item"
+                        onClick={() => setAccountMenuOpen(false)}
+                      >
+                        Créditos ({formatBrlFromCents(user.credit_balance_centavos)})
+                      </Link>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="account-menu__item account-menu__item--danger"
+                        onClick={() => void handleLogout()}
+                      >
+                        <LogOut size={14} strokeWidth={1.6} aria-hidden="true" />
+                        Sair
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </>
             ) : (
-              <button
-                type="button"
-                className="btn btn--ghost"
-                onClick={() => {
-                  setResumeLinkError(null);
-                  setInfoModal("retomar");
-                }}
-              >
-                Retomar pedido
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="btn btn--ghost header__desktop-only"
+                  onClick={() => openModal("retomar")}
+                >
+                  Retomar pedido
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--ghost header__mobile-keep"
+                  onClick={() => openAuthModal()}
+                >
+                  Entrar
+                </button>
+              </>
             )}
             <Link to="/" className="btn btn--secondary">
               Novo envio
@@ -127,8 +320,9 @@ export function PageShell({ children, mobileBar = null }: PageShellProps) {
             <div>
               <Link to="/" className="brand">
                 <LogoMark />
-                <span>
+                <span className="brand__wordmark">
                   Render<b>Farm</b>
+                  <small>Cycles sob demanda</small>
                 </span>
               </Link>
               <p>
@@ -154,7 +348,36 @@ export function PageShell({ children, mobileBar = null }: PageShellProps) {
               <a href="/#duvidas" onClick={handleOpenSection("duvidas")}>
                 Dúvidas frequentes
               </a>
-              {lastJob && <Link to={resumeHref}>Retomar pedido</Link>}
+              <a href="/#retomar" onClick={handleOpenSection("retomar")}>
+                Retomar pedido
+              </a>
+              {user ? (
+                <>
+                  <Link to="/conta/pedidos">Meus pedidos</Link>
+                  <Link to="/conta/creditos">
+                    Créditos ({formatBrlFromCents(user.credit_balance_centavos)})
+                  </Link>
+                  <a
+                    href="/#sair"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      void handleLogout();
+                    }}
+                  >
+                    Sair ({user.email})
+                  </a>
+                </>
+              ) : (
+                <a
+                  href="/#entrar"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    openAuthModal();
+                  }}
+                >
+                  Entrar ou criar conta
+                </a>
+              )}
               <a href="/#duvidas" onClick={handleOpenSection("duvidas")}>
                 Privacidade e prazo de 24 h
               </a>
@@ -261,7 +484,10 @@ export function PageShell({ children, mobileBar = null }: PageShellProps) {
                   </p>
                   <KeyValueList
                     items={[
-                      { label: "Exemplo (15 quadros · 4,9 s/quadro)", value: "12 quadros restantes" },
+                      {
+                        label: "Exemplo (15 quadros · 4,9 s/quadro)",
+                        value: "12 quadros restantes",
+                      },
                       { label: "Quadros salvos da prévia", value: "3 quadros (inclusos)" },
                       { label: "Valor fechado no Pix", value: "R$ 4,90" },
                     ]}
@@ -270,29 +496,121 @@ export function PageShell({ children, mobileBar = null }: PageShellProps) {
               )}
 
               {infoModal === "retomar" && (
-                <form onSubmit={handleResumeSubmit} className="space-y-4">
-                  <p style={{ margin: 0, fontSize: 15, color: "var(--text-2)" }}>
-                    Cole o link completo do seu pedido para voltar ao acompanhamento ou ao
-                    download dos quadros.
-                  </p>
-                  <Input
-                    id="resume-link"
-                    type="text"
-                    label="Link do pedido"
-                    placeholder="https://.../jobs/...?token=..."
-                    value={resumeLinkInput}
-                    onChange={(e) => {
-                      setResumeLinkInput(e.target.value);
-                      if (resumeLinkError) setResumeLinkError(null);
-                    }}
-                    error={resumeLinkError}
-                  />
-                  <div className="actions">
-                    <Button type="submit" variant="primary">
-                      Abrir pedido
-                    </Button>
-                  </div>
-                </form>
+                <div className="modal-stack">
+                  <section className="modal-section" aria-label="Pedidos salvos neste navegador">
+                    <div className="modal-section__head">
+                      <h3 className="label">Neste navegador</h3>
+                      {recentJobs.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn btn--ghost"
+                          style={{ height: "auto", padding: 0, fontSize: 13 }}
+                          onClick={handleClearRecent}
+                        >
+                          Limpar lista deste dispositivo
+                        </button>
+                      )}
+                    </div>
+
+                    {recentJobs.length > 0 ? (
+                      <div className="recent-jobs">
+                        {recentJobs.map((item) => (
+                          <button
+                            key={item.jobId}
+                            type="button"
+                            className="recent-job"
+                            onClick={() => handleOpenRecentJob(item)}
+                          >
+                            <div className="recent-job__main">
+                              <span className="recent-job__name mono" title={item.filename}>
+                                {item.filename}
+                              </span>
+                              <span className="recent-job__meta">
+                                <span className="mono">{item.jobId.slice(0, 8)}</span>
+                                <span>·</span>
+                                <span>{formatJobStatusLabelPt(item.status)}</span>
+                                <span>·</span>
+                                <span>{formatTimeRemainingPt(item.expiresAt)}</span>
+                              </span>
+                            </div>
+                            <ArrowRight
+                              size={16}
+                              strokeWidth={1.5}
+                              className="recent-job__arrow"
+                              aria-hidden="true"
+                            />
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="caption">Nenhum pedido ativo salvo neste navegador.</p>
+                    )}
+                  </section>
+
+                  <hr className="divider" />
+
+                  <section className="modal-section" aria-label="Receber meus pedidos por e-mail">
+                    <h3 className="label">Receber meus pedidos por e-mail</h3>
+                    <p style={{ margin: 0, fontSize: 14, color: "var(--text-2)" }}>
+                      Fechou a aba ou trocou de aparelho? Enviamos um link de acesso para os seus
+                      pedidos ativos.
+                    </p>
+                    <form onSubmit={handleRecoveryEmailSubmit} className="space-y-3" noValidate>
+                      <Input
+                        id="recovery-email"
+                        type="email"
+                        label="E-mail usado no envio"
+                        placeholder="voce@estudio.com.br"
+                        value={recoveryEmail}
+                        onChange={(e) => {
+                          setRecoveryEmail(e.target.value);
+                          if (recoveryError) setRecoveryError(null);
+                        }}
+                        error={recoveryError}
+                      />
+                      {recoverySuccess && <Message variant="success">{recoverySuccess}</Message>}
+                      <TurnstileWidget
+                        ref={recoveryTurnstileRef}
+                        onToken={setRecoveryTurnstileToken}
+                      />
+                      <div className="actions">
+                        <Button type="submit" variant="primary" loading={isSendingRecovery}>
+                          Enviar link de acesso
+                        </Button>
+                      </div>
+                    </form>
+                  </section>
+
+                  <details className="faq-item modal-manual">
+                    <summary>
+                      <span>Colar link do pedido</span>
+                      <ChevronDown size={16} strokeWidth={1.5} />
+                    </summary>
+                    <form onSubmit={handleResumeSubmit} className="space-y-3" style={{ marginTop: 12 }}>
+                      <Input
+                        id="resume-link"
+                        name="rf_manual_link_paste"
+                        type="text"
+                        autoComplete="off"
+                        spellCheck={false}
+                        label="Link do pedido"
+                        placeholder="https://.../jobs/...#token=..."
+                        helper="Links ficam válidos por 24 h após a conclusão do render."
+                        value={resumeLinkInput}
+                        onChange={(e) => {
+                          setResumeLinkInput(e.target.value);
+                          if (resumeLinkError) setResumeLinkError(null);
+                        }}
+                        error={resumeLinkError}
+                      />
+                      <div className="actions">
+                        <Button type="submit" variant="secondary">
+                          Abrir pedido
+                        </Button>
+                      </div>
+                    </form>
+                  </details>
+                </div>
               )}
 
               {infoModal === "duvidas" && (
@@ -342,6 +660,8 @@ export function PageShell({ children, mobileBar = null }: PageShellProps) {
           </div>
         </div>
       )}
+
+      <AuthModal />
     </div>
   );
 }

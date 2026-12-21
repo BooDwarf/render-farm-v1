@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     app_env: Literal["development", "staging", "production", "test"] = "development"
     app_debug: bool = False
     app_base_url: str = "http://localhost:8000"
+    frontend_base_url: str = "http://localhost:5173"
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
     # Database (PostgreSQL 16 local / Neon Free; SQLite allowed for unit tests)
@@ -34,12 +35,16 @@ class Settings(BaseSettings):
     # Security & Internal Tokens
     secret_key: str = _DEFAULT_SECRET_KEY
     internal_cleanup_token: str = _DEFAULT_CLEANUP_TOKEN
+    admin_emails: str = ""
     worker_callback_ttl_seconds: int = 7200
 
     # Proxy & Abuse Protection
     trust_proxy_headers: bool = False
     trusted_proxy_ips: str = ""
     turnstile_secret_key: str = ""
+    # Comma-separated keys (minimum 24 characters) accepted from the Blender add-on.
+    # These only bypass Turnstile; normal per-IP job creation limits still apply.
+    addon_api_keys: str = ""
 
     # Storage
     storage_provider: Literal["local", "r2"] = "local"
@@ -127,6 +132,35 @@ class Settings(BaseSettings):
     # Upload limits (1 GB max, .blend only)
     max_upload_size_bytes: int = 1_073_741_824
 
+    # Email & Order Recovery (Frente A)
+    email_provider: Literal["dev", "resend", "smtp"] = "dev"
+    email_from: str = "RenderFarm <no-reply@renderfarm.local>"
+    dev_emails_path: str = ""
+    resend_api_key: str = ""
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_use_tls: bool = True
+
+    recovery_token_ttl_minutes: int = 15
+    recovery_notification_token_ttl_hours: int = 24
+    recovery_rate_limit_max: int = 3
+    recovery_rate_limit_window_minutes: int = 15
+
+    # Passwordless OTP Accounts & Sessions (Frente B)
+    auth_otp_ttl_minutes: int = 10
+    auth_otp_max_attempts: int = 5
+    auth_otp_rate_limit_max: int = 3
+    auth_otp_rate_limit_window_minutes: int = 15
+    auth_session_ttl_days: int = 30
+    auth_session_cookie_name: str = "rf_session"
+
+    # Credits Wallet & Hosted Card Payments Feature Flag (Frente C)
+    credit_topup_min_centavos: int = 1000
+    credit_topup_max_centavos: int = 200_000
+    enable_card_payments: bool = False
+
     @field_validator("database_url", mode="before")
     @classmethod
     def normalize_database_url(cls, value: str) -> str:
@@ -182,6 +216,42 @@ class Settings(BaseSettings):
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 
     @property
+    def admin_emails_set(self) -> frozenset[str]:
+        """Exact, normalized admin e-mail allowlist. Empty or wildcard entries grant no access."""
+        emails: set[str] = set()
+        for raw in self.admin_emails.split(","):
+            candidate = raw.strip().lower()
+            if not candidate or "*" in candidate or "@" not in candidate:
+                continue
+            emails.add(candidate)
+        return frozenset(emails)
+
+    @property
+    def addon_api_keys_set(self) -> frozenset[str]:
+        """Normalized add-on API keys. Entries shorter than 24 chars are ignored as unsafe."""
+        keys: set[str] = set()
+        for raw in self.addon_api_keys.split(","):
+            candidate = raw.strip()
+            if len(candidate) >= 24:
+                keys.add(candidate)
+        return frozenset(keys)
+
+    @property
+    def effective_frontend_base_url(self) -> str:
+        raw = self.frontend_base_url.strip()
+        if raw:
+            return raw.rstrip("/")
+        origins = self.cors_origins_list
+        return (origins[0] if origins else "http://localhost:5173").rstrip("/")
+
+    @property
+    def effective_dev_emails_path(self) -> Path:
+        raw = self.dev_emails_path.strip()
+        if raw:
+            return Path(raw).resolve()
+        return Path(self.local_storage_dir).resolve() / ".dev_emails.jsonl"
+
+    @property
     def trusted_proxy_ips_set(self) -> frozenset[str]:
         return frozenset(ip.strip() for ip in self.trusted_proxy_ips.split(",") if ip.strip())
 
@@ -230,6 +300,20 @@ class Settings(BaseSettings):
                 errors.append("MERCADOPAGO_ACCESS_TOKEN é obrigatório em staging/production.")
             if not self.mercadopago_webhook_secret.strip():
                 errors.append("MERCADOPAGO_WEBHOOK_SECRET é obrigatório em staging/production.")
+        if self.email_provider == "dev":
+            errors.append(
+                "EMAIL_PROVIDER=dev não é permitido em staging/production. "
+                "Configure 'resend' ou 'smtp'."
+            )
+        if self.email_provider == "resend" and not self.resend_api_key.strip():
+            errors.append("RESEND_API_KEY é obrigatório quando EMAIL_PROVIDER=resend.")
+        if self.email_provider == "smtp" and not self.smtp_host.strip():
+            errors.append("SMTP_HOST é obrigatório quando EMAIL_PROVIDER=smtp.")
+        if not self.cors_origins_list or any(o == "*" for o in self.cors_origins_list):
+            errors.append(
+                "CORS_ORIGINS não pode ser vazio nem conter '*' em staging/production "
+                "(autenticação por cookie exige origens explícitas)."
+            )
         if not self.is_rate_limit_active:
             errors.append("Rate limit não pode ficar desativado em staging/production.")
         if self.app_env == "production":

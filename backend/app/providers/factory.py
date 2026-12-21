@@ -4,10 +4,15 @@
 - Render: resolved via providers/render/registry.py ("local", "modal", "http", or custom)
 - Inspection: LocalInspectionProvider | HttpInspectionProvider | ModalInspectionProvider
 - Payment: MockPixGateway ("mock") | MercadoPagoPixGateway ("mercadopago")
+- Email: DevEmailProvider ("dev") | ResendEmailProvider ("resend") | SMTPEmailProvider ("smtp")
 """
 
 from app.core.config import Settings
 from app.core.exceptions import DomainError
+from app.providers.email.base import EmailProvider
+from app.providers.email.dev_email import DevEmailProvider
+from app.providers.email.resend_email import ResendEmailProvider
+from app.providers.email.smtp_email import SMTPEmailProvider
 from app.providers.inspect.base import InspectionProvider
 from app.providers.inspect.http_provider import HttpInspectionProvider
 from app.providers.inspect.local import LocalInspectionProvider
@@ -32,6 +37,7 @@ __all__ = [
     "create_render_provider",
     "create_inspection_provider",
     "create_payment_gateway",
+    "create_email_provider",
 ]
 
 
@@ -121,4 +127,29 @@ def create_payment_gateway(settings: Settings) -> PaymentGateway:
     raise ProviderConfigurationError(
         f"PAYMENT_GATEWAY '{settings.payment_gateway}' não suportado. "
         "Use 'mock' ou 'mercadopago'."
+    )
+
+
+def create_email_provider(settings: Settings) -> EmailProvider:
+    mode = str(settings.email_provider).strip().lower()
+    if mode == "dev":
+        return DevEmailProvider(settings)
+    if mode == "resend":
+        if not settings.resend_api_key.strip():
+            raise ProviderConfigurationError(
+                "Configuração incompleta para EMAIL_PROVIDER=resend. "
+                "Defina RESEND_API_KEY no ambiente."
+            )
+        return ResendEmailProvider(settings)
+    if mode == "smtp":
+        if not settings.smtp_host.strip():
+            raise ProviderConfigurationError(
+                "Configuração incompleta para EMAIL_PROVIDER=smtp. "
+                "Defina SMTP_HOST no ambiente."
+            )
+        return SMTPEmailProvider(settings)
+
+    raise ProviderConfigurationError(
+        f"EMAIL_PROVIDER '{settings.email_provider}' não suportado. "
+        "Use 'dev', 'resend' ou 'smtp'."
     )

@@ -13,7 +13,9 @@ Plataforma web self-serve de renderização sob demanda focada exclusivamente em
 * **Pagamentos Pix resilientes (`PaymentGateway`):** `MockPixGateway` (dev/testes) + `MercadoPagoPixGateway` (Sandbox/Prod) com assinatura HMAC, tabela `webhook_events` idempotente, disparo atômico e polling ativo de fallback (> 15s).
 * **Overdraft = 0 e Retenção 24h:** teto rígido `max_budget_sec` (`PAUSED_BUDGET_CAP` preservando frames concluídos), rate limit de 2 prévias / 24h por e-mail ou IP no PostgreSQL e rotina de limpeza ativa (`EXPIRED`).
 
-> **Fora de escopo na v1.0:** EEVEE, SketchUp, V-Ray, Cinema 4D, 3ds Max, upload de `.zip`, render multi-GPU paralelo, failover entre provedores, `RunPodProvider`/`VastProvider`, assinaturas recorrentes e add-on do Blender.
+> **Fora de escopo na v1.0:** EEVEE, SketchUp, V-Ray, Cinema 4D, 3ds Max, upload de `.zip`, render multi-GPU paralelo, failover entre provedores, `RunPodProvider`/`VastProvider` e assinaturas recorrentes.
+
+> **Add-on do Blender:** veja [`blender-addon/README.md`](blender-addon/README.md) para enviar cenas direto do Blender 4.2+ / 5.x (painel `N` → *RenderFarm*).
 
 ---
 

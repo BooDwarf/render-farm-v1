@@ -35,7 +35,12 @@ def collect_job_storage_keys(job: RenderJob) -> list[str]:
 
 
 class CleanupService:
-    """Deletes expired non-active job artifacts (>24h) by key + prefix and marks jobs EXPIRED."""
+    """Deletes expired non-active job artifacts (>24h) and marks jobs EXPIRED.
+
+    Storage files (.blend, frames, previews, .zip) are purged to keep storage costs near zero,
+    while the RenderJob database row and metadata (filename, frames, pricing, payment_method,
+    r2_output_key delivery marker) remain preserved permanently for account history.
+    """
 
     def __init__(self, *, session: AsyncSession, storage: StorageProvider) -> None:
         self.session = session

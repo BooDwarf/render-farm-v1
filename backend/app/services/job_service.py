@@ -23,8 +23,16 @@ from app.core.security import (
     hash_token,
     verify_token_hash,
 )
-from app.db.models import FrameStatus, JobFrame, JobStatus, RenderJob
+from app.db.models import (
+    FrameStatus,
+    JobFrame,
+    JobStatus,
+    PaymentMethod,
+    PaymentStatus,
+    RenderJob,
+)
 from app.db.repositories import FrameRepository, JobRepository
+from app.providers.email.base import EmailProvider
 from app.providers.inspect.base import InspectionProvider
 from app.providers.inspect.local import LocalInspectionProvider
 from app.providers.render.base import RenderProvider, WorkerFrameSpec, WorkerRenderPayload
@@ -40,6 +48,7 @@ from app.services.blend_validator import (
     validate_blend_magic_bytes,
     validate_file_size,
 )
+from app.services.email_notification_service import EmailNotificationService
 from app.services.inspection_service import (
     InspectionEvaluation,
     InspectionExecutionError,
@@ -106,6 +115,7 @@ class JobService:
         render_provider: RenderProvider | None = None,
         inspect_runner: InspectRunner | None = None,
         inspection_provider: InspectionProvider | None = None,
+        email_provider: EmailProvider | None = None,
     ) -> None:
         self.session = session
         self.storage = storage
@@ -124,6 +134,12 @@ class JobService:
         self.jobs = JobRepository(session)
         self.frames = FrameRepository(session)
         self.rate_limiter = PreviewRateLimitService(session, settings)
+        self.email_provider = email_provider
+        self.notifications = EmailNotificationService(
+            session=session,
+            settings=settings,
+            email_provider=email_provider,
+        )
 
     def _renewed_expiration(self) -> datetime:
         return datetime.now(UTC) + timedelta(hours=self.settings.job_expiration_hours)
@@ -135,6 +151,7 @@ class JobService:
         original_filename: str,
         file_size_bytes: int,
         client_ip: str | None = None,
+        user_id: uuid.UUID | None = None,
     ) -> tuple[RenderJob, str, PresignedUrl]:
         safe_filename = sanitize_and_validate_filename(original_filename)
         validate_file_size(
@@ -156,6 +173,7 @@ class JobService:
 
         job = RenderJob(
             id=job_id,
+            user_id=user_id,
             customer_email=customer_email.strip().lower(),
             client_ip_hash=ip_hash,
             access_token_hash=hash_token(raw_access_token),
@@ -180,14 +198,23 @@ class JobService:
     async def get_authorized_job(
         self,
         job_id: uuid.UUID,
-        access_token: str | None,
+        access_token: str | None = None,
         *,
+        current_user_id: uuid.UUID | None = None,
         with_relations: bool = False,
     ) -> RenderJob:
         job = await self.jobs.get_by_id(job_id, with_relations=with_relations)
         if job is None:
             raise JobNotFoundError("Job de renderização não encontrado.")
-        if not access_token or not verify_token_hash(access_token, job.access_token_hash):
+        has_valid_token = bool(
+            access_token and verify_token_hash(access_token, job.access_token_hash)
+        )
+        is_session_owner = bool(
+            current_user_id is not None
+            and job.user_id is not None
+            and job.user_id == current_user_id
+        )
+        if not has_valid_token and not is_session_owner:
             raise UnauthorizedJobAccessError(
                 "Token de acesso inválido ou ausente para este job."
             )
@@ -197,8 +224,14 @@ class JobService:
         self,
         job_id: uuid.UUID,
         access_token: str | None,
+        *,
+        current_user_id: uuid.UUID | None = None,
     ) -> tuple[RenderJob, BlendCompression]:
-        job = await self.get_authorized_job(job_id, access_token)
+        job = await self.get_authorized_job(
+            job_id,
+            access_token,
+            current_user_id=current_user_id,
+        )
         validate_transition(job.status, JobStatus.UPLOADED, job_id=str(job.id))
 
         if not job.r2_input_key:
@@ -255,8 +288,14 @@ class JobService:
         self,
         job_id: uuid.UUID,
         access_token: str | None,
+        *,
+        current_user_id: uuid.UUID | None = None,
     ) -> tuple[RenderJob, InspectionEvaluation]:
-        job = await self.get_authorized_job(job_id, access_token)
+        job = await self.get_authorized_job(
+            job_id,
+            access_token,
+            current_user_id=current_user_id,
+        )
         if not job.r2_input_key:
             raise FileValidationError("Arquivo de entrada não configurado para este job.")
 
@@ -325,9 +364,15 @@ class JobService:
         access_token: str | None,
         *,
         client_ip: str | None = None,
+        current_user_id: uuid.UUID | None = None,
     ) -> RenderJob:
         """Atomically claim INSPECTED -> PREVIEWING, enforce limits, seed frames, and dispatch."""
-        job = await self.get_authorized_job(job_id, access_token, with_relations=True)
+        job = await self.get_authorized_job(
+            job_id,
+            access_token,
+            current_user_id=current_user_id,
+            with_relations=True,
+        )
         validate_transition(job.status, JobStatus.PREVIEWING, job_id=str(job.id))
 
         if not job.r2_input_key or not job.inspection_json:
@@ -815,4 +860,65 @@ class JobService:
                 )
 
         await self.session.commit()
+
+        # Best-effort credit refunds + lifecycle emails AFTER primary DB commit
+        if payload.mode != "preview":
+            if job.status == JobStatus.DONE.value:
+                await self.notifications.notify_job_done(job)
+            elif job.status == JobStatus.PAUSED_BUDGET_CAP.value:
+                if job.payment_method == PaymentMethod.CREDITS.value:
+                    from app.services.credit_service import CreditService
+
+                    credit_svc = CreditService(
+                        session=self.session,
+                        settings=self.settings,
+                        email_provider=self.email_provider,
+                    )
+                    try:
+                        await credit_svc.refund_job_credits(job)
+                    except Exception:
+                        logger.exception(
+                            "Immediate proportional credit refund failed for job %s; "
+                            "ReconcileService will retry.",
+                            job.id,
+                        )
+                await self.notifications.notify_job_paused_budget_cap(job)
+            elif job.status == JobStatus.FAILED.value:
+                if job.payment_method == PaymentMethod.CREDITS.value:
+                    from app.services.credit_service import CreditService
+
+                    refunded_credits = False
+                    if not job.r2_output_key:
+                        credit_svc = CreditService(
+                            session=self.session,
+                            settings=self.settings,
+                            email_provider=self.email_provider,
+                        )
+                        try:
+                            entry = await credit_svc.refund_job_credits(job)
+                            refunded_credits = entry is not None
+                        except Exception:
+                            logger.exception(
+                                "Immediate full credit refund failed for job %s; "
+                                "ReconcileService will retry.",
+                                job.id,
+                            )
+                    await self.notifications.notify_job_failed_after_payment(
+                        job,
+                        refunded=refunded_credits,
+                    )
+                else:
+                    was_paid = any(
+                        p.status in {PaymentStatus.APPROVED.value, PaymentStatus.REFUNDED.value}
+                        for p in job.payments
+                    )
+                    if was_paid:
+                        already_refunded = any(
+                            p.status == PaymentStatus.REFUNDED.value for p in job.payments
+                        )
+                        await self.notifications.notify_job_failed_after_payment(
+                            job,
+                            refunded=already_refunded,
+                        )
+
         return job

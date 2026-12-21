@@ -35,7 +35,7 @@ def create_watermarked_preview(
     max_width: int = DEFAULT_MAX_WIDTH,
     jpeg_quality: int = DEFAULT_JPEG_QUALITY,
 ) -> Path:
-    """Create a resized JPEG preview with a discreet corner badge and ~18% opacity protection."""
+    """Create a resized JPEG preview with a bottom-center badge and ~18% opacity protection."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
 
     with Image.open(source_path) as img:
@@ -66,7 +66,8 @@ def create_watermarked_preview(
     draw.text((cx + 1, cy + 1), watermark_text, font=center_font, fill=(0, 0, 0, 32))
     draw.text((cx, cy), watermark_text, font=center_font, fill=(255, 255, 255, line_alpha))
 
-    # 2. Small discreet semi-transparent badge in the bottom-right corner
+    # 2. Small discreet semi-transparent badge centered along the bottom edge
+    # (keeps bottom-right corner free for the V3 .preview__frame L-shaped framing marks)
     badge_font = _load_font(max(12, int(min(width, height) * 0.022)))
     badge_bbox = draw.textbbox((0, 0), watermark_text, font=badge_font)
     tw = badge_bbox[2] - badge_bbox[0]
@@ -78,9 +79,9 @@ def create_watermarked_preview(
 
     box_w = tw + pad_x * 2
     box_h = th + pad_y * 2
-    x1 = width - margin
+    x0 = max(0, (width - box_w) // 2)
+    x1 = min(width, x0 + box_w)
     y1 = height - margin
-    x0 = max(0, x1 - box_w)
     y0 = max(0, y1 - box_h)
 
     draw.rounded_rectangle(

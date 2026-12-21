@@ -34,12 +34,17 @@ export function HomePage() {
 
   return (
     <PageShell>
-      <div className="pagehead">
-        <p className="eyebrow">Etapa 1 de 5</p>
-        <h1 className="h1">Envie seu arquivo .blend</h1>
+      <div className="pagehead pagehead--home">
+        <p className="eyebrow">Renderização Cycles sob demanda</p>
+        <h1 className="h1">Seu .blend renderizado sem deixar sua máquina presa.</h1>
         <p className="lead">
-          Veja o preço fechado antes de pagar. Você só paga o que aprovar.
+          Envie a cena, confira prévias reais e receba um preço fechado antes de pagar.
         </p>
+        <ul className="proofline" aria-label="Informações principais do serviço">
+          <li>Blender 4.2+ e 5.x</li>
+          <li>Preço fechado antes do Pix</li>
+          <li>Arquivos apagados em 24 h</li>
+        </ul>
       </div>
 
       <Stepper currentStep={1} />
@@ -48,7 +53,7 @@ export function HomePage() {
         <main className="layout__main">
           <UploadZone
             onJobReady={(jobId, accessToken, initialError) => {
-              navigate(`/jobs/${jobId}?token=${encodeURIComponent(accessToken)}`, {
+              navigate(`/jobs/${jobId}#token=${encodeURIComponent(accessToken)}`, {
                 state: initialError ? { initialError } : undefined,
               });
             }}

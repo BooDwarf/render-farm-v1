@@ -39,8 +39,10 @@ class CleanupResponse(BaseModel):
 
 class ReconcileResponse(BaseModel):
     synced_payments: int = 0
+    synced_topups: int = 0
     retried_paid_dispatches: int = 0
     failed_stuck_jobs: int = 0
     refunded_payments: int = 0
+    refunded_credit_jobs: int = 0
     cancelled_provider_jobs: int = 0
     actions: list[str] = Field(default_factory=list)

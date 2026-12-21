@@ -16,6 +16,7 @@ import json
 import logging
 import subprocess
 import tempfile
+import threading
 import time
 import zipfile
 from collections.abc import Callable, Iterator
@@ -65,6 +66,8 @@ def parse_args():
     parser.add_argument("--device", default="OPTIX", choices=["OPTIX", "CUDA", "CPU"])
     parser.add_argument("--format", default="PNG")
     parser.add_argument("--scale-factor", type=float, default=1.0)
+    parser.add_argument("--frames-file", default="")
+    parser.add_argument("--output-dir", default="")
     return parser.parse_args(argv)
 
 def configure():
@@ -123,6 +126,44 @@ def configure():
 
 configure()
 '''
+
+FRAME_DONE_MARKER = "<<<FRAME_DONE"
+FRAME_ERROR_MARKER = "<<<FRAME_ERROR"
+FRAME_ERROR_EXIT_CODE = 70
+
+# Batch driver: same device/format config as above, then renders every frame from a
+# JSON list inside ONE Blender process (persistent data keeps BVH/textures loaded).
+# Prints a sentinel per finished frame so the parent can upload + report it right away.
+_BATCH_DRIVER_TAIL = r'''
+import json
+import os
+
+def render_batch():
+    args = parse_args()
+    with open(args.frames_file, "r", encoding="utf-8") as fh:
+        frames = [int(n) for n in json.load(fh)]
+    scene = bpy.context.scene
+    if len(frames) > 1:
+        scene.cycles.use_persistent_data = True
+    for n in frames:
+        try:
+            scene.frame_set(n)
+            scene.render.filepath = os.path.join(args.output_dir, "frame_%06d" % n)
+            bpy.ops.render.render(write_still=True)
+        except Exception as exc:
+            msg = str(exc).replace("\n", " ")
+            print("<<<FRAME_ERROR %d|%s>>>" % (n, msg), flush=True)
+            sys.exit(70)
+        print("<<<FRAME_DONE %d>>>" % n, flush=True)
+
+configure()
+render_batch()
+'''
+
+_RENDER_DRIVER_SCRIPT = (
+    _CONFIGURE_CYCLES_SCRIPT.rstrip().removesuffix("configure()")
+    + _BATCH_DRIVER_TAIL
+)
 
 _FORMAT_EXTENSIONS: dict[str, str] = {
     "PNG": ".png",
@@ -214,16 +255,217 @@ def build_render_command(
 
 
 def _find_rendered_frame(output_dir: Path, frame_number: int) -> Path | None:
-    pattern_prefix = f"frame_{frame_number:06d}"
+    """Return the file rendered for `frame_number`, matching the exact stem only.
+
+    Exact `frame_{n:06d}` matching prevents frame 1 from picking up
+    `frame_000011.png` (the old substring fallback was ambiguous).
+    """
+    if not output_dir.is_dir():
+        return None
+    exact_stem = f"frame_{frame_number:06d}"
     for candidate in sorted(output_dir.iterdir()):
-        if candidate.is_file() and candidate.name.startswith(pattern_prefix):
+        if candidate.is_file() and candidate.stem == exact_stem:
             return candidate
-    candidates = [
-        p
-        for p in sorted(output_dir.iterdir())
-        if p.is_file() and str(frame_number) in p.stem
+    return None
+
+
+def build_batch_render_command(
+    *,
+    blender_executable: str,
+    blend_path: Path,
+    driver_script_path: Path,
+    frames_file: Path,
+    output_dir: Path,
+    device: str,
+    output_format: str,
+    scale_factor: float = 1.0,
+) -> list[str]:
+    """Build the persistent-batch Blender command.
+
+    Same mandatory hardening flags as build_render_command. No --render-frame:
+    the embedded batch driver loops over frames_file inside ONE process with
+    cycles.use_persistent_data enabled and writes into output_dir itself.
+    """
+    return [
+        blender_executable,
+        "--background",
+        "--factory-startup",
+        "--disable-autoexec",
+        str(blend_path),
+        "--python",
+        str(driver_script_path),
+        "--",
+        "--device",
+        device,
+        "--format",
+        output_format,
+        "--scale-factor",
+        f"{scale_factor:.4f}",
+        "--frames-file",
+        str(frames_file),
+        "--output-dir",
+        str(output_dir),
     ]
-    return candidates[0] if candidates else None
+
+
+@dataclass(frozen=True, slots=True)
+class BatchFrameEvent:
+    """One finished frame inside a persistent batch process."""
+
+    frame_number: int
+    output_file: Path | None
+    wall_sec: float
+    stdout_chunk: str
+
+
+@dataclass(frozen=True, slots=True)
+class BatchRunResult:
+    returncode: int
+    stdout: str
+    stderr: str
+    wall_sec: float
+    timed_out: bool
+    budget_exhausted: bool
+    completed_frames: list[int]
+    failed_frame: int | None
+    error_message: str
+
+
+# Injectable batch runner (same keyword contract as run_batch_render) so tests can
+# exercise the batch branch without spawning a real Blender subprocess.
+BatchRunner = Callable[..., BatchRunResult]
+
+
+def _terminate_process(proc: subprocess.Popen) -> None:
+    try:
+        proc.terminate()
+        proc.wait(timeout=10)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            logger.exception("Failed to kill batch render process")
+
+
+def run_batch_render(
+    command: list[str],
+    *,
+    output_dir: Path,
+    timeout_sec: float,
+    on_frame: Callable[[BatchFrameEvent], None] | None = None,
+    deadline_monotonic: float | None = None,
+) -> BatchRunResult:
+    """Run one persistent Blender process and stream per-frame sentinels.
+
+    Calls on_frame as soon as each `<<<FRAME_DONE n>>>` is seen, so uploads and
+    callbacks happen while the next frame is still rendering. Stops the process
+    when deadline_monotonic passes, so the budget cap cannot overdraft.
+    """
+    started = time.monotonic()
+    collected: list[str] = []
+    chunk: list[str] = []
+    completed: list[int] = []
+    failed_frame: int | None = None
+    error_message = ""
+    timed_out = False
+    budget_exhausted = False
+    last_frame_at = started
+
+    proc = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+
+    # Watchdog: a silent Blender (long frame, no stdout) must still be killed
+    # exactly at the budget/timeout, otherwise overdraft > 0.
+    kill_at = started + timeout_sec
+    if deadline_monotonic is not None:
+        kill_at = min(kill_at, deadline_monotonic)
+    watchdog_fired = threading.Event()
+
+    def _watchdog() -> None:
+        watchdog_fired.set()
+        _terminate_process(proc)
+
+    timer = threading.Timer(max(0.0, kill_at - time.monotonic()), _watchdog)
+    timer.daemon = True
+    timer.start()
+
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            collected.append(raw_line)
+            chunk.append(raw_line)
+            line = raw_line.strip()
+
+            if line.startswith(FRAME_ERROR_MARKER):
+                body = line[len(FRAME_ERROR_MARKER) :].strip().removesuffix(">>>")
+                num, _, msg = body.partition("|")
+                try:
+                    failed_frame = int(num.strip())
+                except ValueError:
+                    failed_frame = None
+                error_message = msg.strip()
+                break
+
+            if line.startswith(FRAME_DONE_MARKER):
+                body = line[len(FRAME_DONE_MARKER) :].strip().removesuffix(">>>")
+                try:
+                    frame_number = int(body.strip())
+                except ValueError:
+                    continue
+                now = time.monotonic()
+                event = BatchFrameEvent(
+                    frame_number=frame_number,
+                    output_file=_find_rendered_frame(output_dir, frame_number),
+                    wall_sec=now - last_frame_at,
+                    stdout_chunk="".join(chunk),
+                )
+                chunk = []
+                last_frame_at = now
+                completed.append(frame_number)
+                if on_frame is not None:
+                    on_frame(event)
+
+            now = time.monotonic()
+            if deadline_monotonic is not None and now >= deadline_monotonic:
+                budget_exhausted = True
+                break
+            if now - started >= timeout_sec:
+                timed_out = True
+                break
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            _terminate_process(proc)
+
+    if watchdog_fired.is_set() and not (timed_out or budget_exhausted):
+        if deadline_monotonic is not None and deadline_monotonic <= started + timeout_sec:
+            budget_exhausted = True
+        else:
+            timed_out = True
+
+    returncode = proc.poll()
+    if returncode is None:
+        returncode = -1
+    stdout_text = "".join(collected)
+    if failed_frame is not None and not error_message:
+        error_message = f"Frame {failed_frame} falhou durante a renderizacao em lote"
+
+    return BatchRunResult(
+        returncode=int(returncode),
+        stdout=stdout_text,
+        stderr="",
+        wall_sec=time.monotonic() - started,
+        timed_out=timed_out,
+        budget_exhausted=budget_exhausted,
+        completed_frames=completed,
+        failed_frame=failed_frame,
+        error_message=error_message,
+    )
 
 
 def _default_blender_runner(
@@ -539,11 +781,122 @@ def _render_frame_with_fallback(
     return last_result, last_device
 
 
+def _handle_completed_frame(
+    *,
+    client: httpx.Client,
+    frame_spec: dict[str, Any],
+    frame_num: int,
+    output_file: Path,
+    stdout: str,
+    wall_sec: float,
+    mode: str,
+    is_still_preview: bool,
+    frame_work_dir: Path,
+    package_dir: Path,
+    packaged_files: list[Path],
+    pure_times: list[float],
+    overhead_times: list[float],
+    callback_base_url: str,
+    callback_token: str,
+    http_retries: int,
+    http_backoff_sec: float,
+) -> None:
+    """Upload, report and package one finished frame.
+
+    Shared by the single-frame loop and the persistent-batch on_frame callback so
+    both paths produce identical uploads, callbacks and package contents.
+    """
+    parsed_timing = parse_pure_cycles_render_time(stdout, frame_number=frame_num)
+    pure_sec = (
+        parsed_timing.pure_render_sec
+        if parsed_timing is not None
+        else max(0.01, wall_sec)
+    )
+    overhead_sec = max(0.0, round(wall_sec - pure_sec, 4))
+    pure_times.append(pure_sec)
+    overhead_times.append(overhead_sec)
+
+    clean_key_reported: str | None = None
+    watermarked_key_reported: str | None = None
+
+    if mode == "preview":
+        if not is_still_preview and frame_spec.get("clean_upload_url"):
+            _upload_file(
+                client,
+                str(frame_spec["clean_upload_url"]),
+                output_file,
+                max_attempts=http_retries,
+                backoff_base_sec=http_backoff_sec,
+            )
+            clean_key_reported = str(frame_spec.get("clean_key") or "")
+
+        if frame_spec.get("watermarked_upload_url"):
+            wm_path = frame_work_dir / f"preview_{frame_num:06d}.jpg"
+            create_watermarked_preview(output_file, wm_path)
+            _upload_file(
+                client,
+                str(frame_spec["watermarked_upload_url"]),
+                wm_path,
+                content_type="image/jpeg",
+                max_attempts=http_retries,
+                backoff_base_sec=http_backoff_sec,
+            )
+            watermarked_key_reported = str(frame_spec.get("watermarked_key") or "")
+
+        frame_status = "PENDING" if is_still_preview else "RENDERED"
+        _post_callback(
+            client,
+            callback_base_url,
+            f"frames/{frame_num}",
+            callback_token,
+            {
+                "status": frame_status,
+                "is_sample": True,
+                "r2_clean_key": clean_key_reported,
+                "r2_watermarked_key": watermarked_key_reported,
+                "pure_render_sec": pure_sec,
+                "overhead_sec": overhead_sec,
+            },
+            max_attempts=http_retries,
+            backoff_base_sec=http_backoff_sec,
+        )
+    else:
+        if frame_spec.get("clean_upload_url"):
+            _upload_file(
+                client,
+                str(frame_spec["clean_upload_url"]),
+                output_file,
+                max_attempts=http_retries,
+                backoff_base_sec=http_backoff_sec,
+            )
+            clean_key_reported = str(frame_spec.get("clean_key") or "")
+
+        _post_callback(
+            client,
+            callback_base_url,
+            f"frames/{frame_num}",
+            callback_token,
+            {
+                "status": "RENDERED",
+                "is_sample": False,
+                "r2_clean_key": clean_key_reported,
+                "pure_render_sec": pure_sec,
+                "overhead_sec": overhead_sec,
+            },
+            max_attempts=http_retries,
+            backoff_base_sec=http_backoff_sec,
+        )
+        dest_in_pkg = package_dir / f"frame_{frame_num:06d}{output_file.suffix}"
+        dest_in_pkg.write_bytes(output_file.read_bytes())
+        packaged_files.append(dest_in_pkg)
+
+
 def execute_worker_payload(
     payload: dict[str, Any],
     *,
     http_client: httpx.Client | None = None,
     blender_runner: BlenderRunner = _default_blender_runner,
+    batch_runner: BatchRunner | None = None,
     http_retries: int = 3,
     http_backoff_sec: float = 0.5,
 ) -> dict[str, Any]:
@@ -580,6 +933,8 @@ def execute_worker_payload(
             blend_path = tmp_root / "input.blend"
             config_script_path = tmp_root / "configure_cycles.py"
             config_script_path.write_text(_CONFIGURE_CYCLES_SCRIPT, encoding="utf-8")
+            render_driver_path = tmp_root / "render_driver.py"
+            render_driver_path.write_text(_RENDER_DRIVER_SCRIPT, encoding="utf-8")
 
             if mode == "full":
                 _post_callback(
@@ -608,27 +963,265 @@ def execute_worker_payload(
 
             render_clock_start = time.monotonic()
 
-            for frame_spec in frames:
-                frame_num = int(frame_spec["frame_number"])
-                already_rendered = bool(frame_spec.get("already_rendered", False))
-
-                if mode == "full" and already_rendered and frame_spec.get("clean_download_url"):
-                    ext = extension_for_format(output_format)
-                    reused_path = package_dir / f"frame_{frame_num:06d}{ext}"
+            # Reused sample frames are downloaded BEFORE any rendering starts so an
+            # early budget-cap return still packages them into the partial ZIP.
+            reused_nums: set[int] = set()
+            if mode == "full":
+                for reuse_spec in frames:
+                    if not (
+                        reuse_spec.get("already_rendered")
+                        and reuse_spec.get("clean_download_url")
+                    ):
+                        continue
+                    reuse_num = int(reuse_spec["frame_number"])
+                    reused_path = (
+                        package_dir
+                        / f"frame_{reuse_num:06d}{extension_for_format(output_format)}"
+                    )
                     _download_file(
                         client,
-                        str(frame_spec["clean_download_url"]),
+                        str(reuse_spec["clean_download_url"]),
                         reused_path,
                         max_attempts=http_retries,
                         backoff_base_sec=http_backoff_sec,
                     )
                     packaged_files.append(reused_path)
                     reused_frames_count += 1
+                    reused_nums.add(reuse_num)
                     logger.info(
                         "Reused already-rendered sample frame %s for job %s",
-                        frame_num,
+                        reuse_num,
                         job_id,
                     )
+
+            batch_completed: set[int] = set()
+            use_batch = batch_runner is not None or blender_runner is _default_blender_runner
+            if use_batch:
+                run_batch = batch_runner or run_batch_render
+                render_specs = [
+                    f for f in frames if int(f["frame_number"]) not in reused_nums
+                ]
+                if render_specs:
+                    spec_by_num = {int(f["frame_number"]): f for f in render_specs}
+                    batch_out = tmp_root / "batch_out"
+                    batch_out.mkdir(parents=True, exist_ok=True)
+                    frames_file = tmp_root / "batch_frames.json"
+
+                    batch_fmt = (
+                        "PNG"
+                        if (is_still_preview and "EXR" in output_format)
+                        else output_format
+                    )
+
+                    def _on_batch_frame(ev: BatchFrameEvent) -> None:
+                        nonlocal rendered_frames_count
+                        if ev.output_file is None:
+                            return
+                        spec = spec_by_num.get(ev.frame_number)
+                        if spec is None:
+                            return
+                        fwd = tmp_root / f"f_{ev.frame_number:06d}"
+                        fwd.mkdir(parents=True, exist_ok=True)
+                        _handle_completed_frame(
+                            client=client,
+                            frame_spec=spec,
+                            frame_num=ev.frame_number,
+                            output_file=ev.output_file,
+                            stdout=ev.stdout_chunk,
+                            wall_sec=ev.wall_sec,
+                            mode=mode,
+                            is_still_preview=is_still_preview,
+                            frame_work_dir=fwd,
+                            package_dir=package_dir,
+                            packaged_files=packaged_files,
+                            pure_times=pure_times,
+                            overhead_times=overhead_times,
+                            callback_base_url=callback_base_url,
+                            callback_token=callback_token,
+                            http_retries=http_retries,
+                            http_backoff_sec=http_backoff_sec,
+                        )
+                        batch_completed.add(ev.frame_number)
+                        rendered_frames_count += 1
+
+                    # Device fallback in batch mode: each device is tried at most once
+                    # and only the frames still unrendered are retried on the next one.
+                    device_chain = list(active_devices)
+                    batch_result: BatchRunResult | None = None
+                    device_idx = 0
+                    gpu_chain_exhausted = False
+
+                    for idx, batch_device in enumerate(device_chain):
+                        device_idx = idx
+                        pending = [
+                            n for n in sorted(spec_by_num) if n not in batch_completed
+                        ]
+                        if not pending:
+                            break
+
+                        elapsed_batch = time.monotonic() - render_clock_start
+                        remaining_batch = budget_limit_sec - elapsed_batch
+                        if remaining_batch <= 0.5:
+                            batch_result = BatchRunResult(
+                                returncode=-9,
+                                stdout="",
+                                stderr="",
+                                wall_sec=round(elapsed_batch, 4),
+                                timed_out=False,
+                                budget_exhausted=True,
+                                completed_frames=[],
+                                failed_frame=None,
+                                error_message="Budget cap reached before batch render.",
+                            )
+                            break
+
+                        frames_file.write_text(json.dumps(pending), encoding="utf-8")
+                        batch_cmd = build_batch_render_command(
+                            blender_executable=blender_executable,
+                            blend_path=blend_path,
+                            driver_script_path=render_driver_path,
+                            frames_file=frames_file,
+                            output_dir=batch_out,
+                            device=batch_device,
+                            output_format=batch_fmt,
+                            scale_factor=scale_factor if is_still_preview else 1.0,
+                        )
+                        used_device = batch_device
+                        batch_result = run_batch(
+                            batch_cmd,
+                            output_dir=batch_out,
+                            timeout_sec=remaining_batch,
+                            on_frame=_on_batch_frame,
+                            deadline_monotonic=render_clock_start + budget_limit_sec,
+                        )
+
+                        if batch_result.budget_exhausted or batch_result.timed_out:
+                            break
+                        if batch_result.returncode == 0 and batch_result.failed_frame is None:
+                            break
+                        if not is_gpu_or_vram_error(
+                            batch_result.returncode,
+                            f"{batch_result.stdout}\n{batch_result.error_message}",
+                            batch_result.stderr,
+                        ):
+                            break
+                        if idx + 1 < len(device_chain):
+                            logger.warning(
+                                "Batch device %s failed for job %s (rc=%s). "
+                                "Retrying remaining frames on %s.",
+                                batch_device,
+                                job_id,
+                                batch_result.returncode,
+                                device_chain[idx + 1],
+                            )
+                            continue
+                        gpu_chain_exhausted = True
+
+                    # Never retry an already-failed device in the per-frame loop.
+                    active_devices = device_chain[device_idx:]
+
+                    if gpu_chain_exhausted and batch_result is not None:
+                        gpu_msg = batch_result.error_message or (
+                            "Falha de GPU/VRAM: nenhum dispositivo disponível na cadeia "
+                            f"{'/'.join(device_chain)}."
+                        )
+                        _post_callback(
+                            client,
+                            callback_base_url,
+                            "complete",
+                            callback_token,
+                            {
+                                "mode": mode,
+                                "outcome": "FAILED",
+                                "pure_render_sec_list": pure_times,
+                                "per_frame_overhead_sec_list": overhead_times,
+                                "output_zip_key": None,
+                                "device_used": used_device,
+                                "error_message": gpu_msg,
+                            },
+                            max_attempts=http_retries,
+                            backoff_base_sec=http_backoff_sec,
+                        )
+                        return {
+                            "outcome": "FAILED",
+                            "rendered_frames": rendered_frames_count,
+                            "reused_frames": reused_frames_count,
+                            "pure_render_sec_list": pure_times,
+                            "per_frame_overhead_sec_list": overhead_times,
+                            "output_zip_key": None,
+                            "device_used": used_device,
+                        }
+
+                    if batch_result is not None and (
+                        batch_result.budget_exhausted or batch_result.timed_out
+                    ):
+                        outcome = "PAUSED_BUDGET_CAP" if mode == "full" else "FAILED"
+                        partial_zip_key = None
+                        if mode == "full" and packaged_files:
+                            try:
+                                partial_zip_key = _package_and_upload_zip(
+                                    client=client,
+                                    job_id=job_id,
+                                    tmp_root=tmp_root,
+                                    packaged_files=packaged_files,
+                                    payload=payload,
+                                    max_zip_bytes=max_zip_bytes,
+                                    http_retries=http_retries,
+                                    http_backoff_sec=http_backoff_sec,
+                                )
+                            except Exception:
+                                logger.exception(
+                                    "Failed to package partial zip for job %s", job_id
+                                )
+                        msg = (
+                            "Teto rígido de tempo contratado atingido durante a "
+                            "renderização em lote (overdraft = 0). "
+                            "Os frames já concluídos foram preservados."
+                            if mode == "full"
+                            else (
+                                "A geração de prévia excedeu o limite de "
+                                f"{int(budget_limit_sec)}s."
+                            )
+                        )
+                        _post_callback(
+                            client,
+                            callback_base_url,
+                            "complete",
+                            callback_token,
+                            {
+                                "mode": mode,
+                                "outcome": outcome,
+                                "pure_render_sec_list": pure_times,
+                                "per_frame_overhead_sec_list": overhead_times,
+                                "output_zip_key": partial_zip_key,
+                                "device_used": used_device,
+                                "error_message": msg,
+                            },
+                            max_attempts=http_retries,
+                            backoff_base_sec=http_backoff_sec,
+                        )
+                        return {
+                            "outcome": outcome,
+                            "rendered_frames": rendered_frames_count,
+                            "reused_frames": reused_frames_count,
+                            "pure_render_sec_list": pure_times,
+                            "per_frame_overhead_sec_list": overhead_times,
+                            "output_zip_key": partial_zip_key,
+                            "device_used": used_device,
+                        }
+                    # Frame error / non-zero exit: fall through so the per-frame
+                    # loop re-renders only the frames the batch did not finish,
+                    # keeping device fallback and detailed error reporting intact.
+
+            for frame_spec in frames:
+                frame_num = int(frame_spec["frame_number"])
+                already_rendered = bool(frame_spec.get("already_rendered", False))
+
+                if frame_num in batch_completed or frame_num in reused_nums:
+                    continue
+
+                if mode == "full" and already_rendered and frame_spec.get("clean_download_url"):
+                    # Already downloaded into packaged_files before the batch render.
                     continue
 
                 elapsed_sec = time.monotonic() - render_clock_start
@@ -796,94 +1389,26 @@ def execute_worker_payload(
                         "device_used": used_device,
                     }
 
-                parsed_timing = parse_pure_cycles_render_time(
-                    result.stdout,
-                    frame_number=frame_num,
+                _handle_completed_frame(
+                    client=client,
+                    frame_spec=frame_spec,
+                    frame_num=frame_num,
+                    output_file=result.output_file,
+                    stdout=result.stdout,
+                    wall_sec=result.wall_sec,
+                    mode=mode,
+                    is_still_preview=is_still_preview,
+                    frame_work_dir=frame_work_dir,
+                    package_dir=package_dir,
+                    packaged_files=packaged_files,
+                    pure_times=pure_times,
+                    overhead_times=overhead_times,
+                    callback_base_url=callback_base_url,
+                    callback_token=callback_token,
+                    http_retries=http_retries,
+                    http_backoff_sec=http_backoff_sec,
                 )
-                pure_sec = (
-                    parsed_timing.pure_render_sec
-                    if parsed_timing is not None
-                    else max(0.01, result.wall_sec)
-                )
-                overhead_sec = max(0.0, round(result.wall_sec - pure_sec, 4))
-                pure_times.append(pure_sec)
-                overhead_times.append(overhead_sec)
-
-                clean_key_reported: str | None = None
-                watermarked_key_reported: str | None = None
-
-                if mode == "preview":
-                    if not is_still_preview and frame_spec.get("clean_upload_url"):
-                        _upload_file(
-                            client,
-                            str(frame_spec["clean_upload_url"]),
-                            result.output_file,
-                            max_attempts=http_retries,
-                            backoff_base_sec=http_backoff_sec,
-                        )
-                        clean_key_reported = str(frame_spec.get("clean_key") or "")
-
-                    if frame_spec.get("watermarked_upload_url"):
-                        wm_path = frame_work_dir / f"preview_{frame_num:06d}.jpg"
-                        create_watermarked_preview(result.output_file, wm_path)
-                        _upload_file(
-                            client,
-                            str(frame_spec["watermarked_upload_url"]),
-                            wm_path,
-                            content_type="image/jpeg",
-                            max_attempts=http_retries,
-                            backoff_base_sec=http_backoff_sec,
-                        )
-                        watermarked_key_reported = str(frame_spec.get("watermarked_key") or "")
-
-                    frame_status = "PENDING" if is_still_preview else "RENDERED"
-                    _post_callback(
-                        client,
-                        callback_base_url,
-                        f"frames/{frame_num}",
-                        callback_token,
-                        {
-                            "status": frame_status,
-                            "is_sample": True,
-                            "r2_clean_key": clean_key_reported,
-                            "r2_watermarked_key": watermarked_key_reported,
-                            "pure_render_sec": pure_sec,
-                            "overhead_sec": overhead_sec,
-                        },
-                        max_attempts=http_retries,
-                        backoff_base_sec=http_backoff_sec,
-                    )
-                    rendered_frames_count += 1
-                else:
-                    if frame_spec.get("clean_upload_url"):
-                        _upload_file(
-                            client,
-                            str(frame_spec["clean_upload_url"]),
-                            result.output_file,
-                            max_attempts=http_retries,
-                            backoff_base_sec=http_backoff_sec,
-                        )
-                        clean_key_reported = str(frame_spec.get("clean_key") or "")
-
-                    _post_callback(
-                        client,
-                        callback_base_url,
-                        f"frames/{frame_num}",
-                        callback_token,
-                        {
-                            "status": "RENDERED",
-                            "is_sample": False,
-                            "r2_clean_key": clean_key_reported,
-                            "pure_render_sec": pure_sec,
-                            "overhead_sec": overhead_sec,
-                        },
-                        max_attempts=http_retries,
-                        backoff_base_sec=http_backoff_sec,
-                    )
-                    dest_in_pkg = package_dir / f"frame_{frame_num:06d}{result.output_file.suffix}"
-                    dest_in_pkg.write_bytes(result.output_file.read_bytes())
-                    packaged_files.append(dest_in_pkg)
-                    rendered_frames_count += 1
+                rendered_frames_count += 1
 
             # Finalize job
             output_zip_key: str | None = None
