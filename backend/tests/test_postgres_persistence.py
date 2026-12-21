@@ -46,7 +46,7 @@ async def test_postgresql_real_jsonb_locks_and_idempotency_constraints() -> None
         async with session_factory() as session:
             # Verify Alembic migrations applied cleanly
             version_row = await session.execute(text("SELECT version_num FROM alembic_version"))
-            assert version_row.scalar_one() == "0004_credits_ledger_and_topups"
+            assert version_row.scalar_one() == "0005_payment_settlement"
 
             job = RenderJob(
                 id=job_id,

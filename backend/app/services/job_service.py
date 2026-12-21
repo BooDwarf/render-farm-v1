@@ -80,6 +80,14 @@ _FORMAT_EXTENSIONS: dict[str, str] = {
     "WEBP": ".webp",
 }
 
+FULL_RENDER_STATUSES = frozenset(
+    {JobStatus.QUEUED.value, JobStatus.RENDERING.value, JobStatus.PACKAGING.value}
+)
+WORKER_ACTIVE_STATUSES = FULL_RENDER_STATUSES | {JobStatus.PREVIEWING.value}
+
+# Blender prints times with 10 ms resolution, so a trivial scene can report 0.00 s.
+_MIN_PURE_RENDER_SEC = 0.01
+
 _PROVIDER_PACKAGING_BUFFER_SEC = 120.0
 _PRESIGNED_URL_SAFETY_BUFFER_SEC = 900
 
@@ -144,6 +152,10 @@ class JobService:
     def _renewed_expiration(self) -> datetime:
         return datetime.now(UTC) + timedelta(hours=self.settings.job_expiration_hours)
 
+    async def _fail_job(self, job: RenderJob, message: str) -> None:
+        transition_job(job, JobStatus.FAILED, error_message=message)
+        await self.session.commit()
+
     async def create_job(
         self,
         *,
@@ -184,14 +196,15 @@ class JobService:
             expires_at=expires_at,
         )
         await self.jobs.create(job)
-        await self.session.commit()
 
-        # Bind signed PUT URL to the declared file size to prevent oversized uploads
+        # Bind signed PUT URL to the declared file size to prevent oversized uploads.
+        # Signed before the commit so a storage failure leaves no orphan job behind.
         presigned = await self.storage.generate_presigned_upload_url(
             r2_input_key,
             content_type="application/octet-stream",
             content_length=file_size_bytes,
         )
+        await self.session.commit()
         logger.info("Created render job %s for %s", job.id, job.customer_email)
         return job, raw_access_token, presigned
 
@@ -323,29 +336,30 @@ class JobService:
                 blend_key=job.r2_input_key,
                 storage=self.storage,
             )
+            evaluation = evaluate_inspection_report(
+                raw_report,
+                worker_blender_version=self.settings.modal_blender_version,
+                max_frames=self.settings.max_frames,
+                max_resolution_width=self.settings.max_resolution_width,
+                max_resolution_height=self.settings.max_resolution_height,
+                max_samples=self.settings.max_samples,
+            )
+            frame_start = int(evaluation.normalized_report["frame_start"])
+            frame_end = int(evaluation.normalized_report["frame_end"])
         except InspectionExecutionError as exc:
-            transition_job(job, JobStatus.FAILED, error_message=str(exc))
-            await self.session.commit()
+            await self._fail_job(job, str(exc))
             logger.error("Inspection execution failed for job %s: %s", job.id, exc)
             raise
         except Exception as exc:
+            # A malformed report must end in FAILED too, never leave the job in INSPECTING.
             err_msg = "Erro interno ao inspecionar o arquivo .blend."
-            transition_job(job, JobStatus.FAILED, error_message=err_msg)
-            await self.session.commit()
+            await self._fail_job(job, err_msg)
             logger.exception("Unexpected inspection error for job %s", job.id)
             raise InspectionExecutionError(err_msg) from exc
 
-        evaluation = evaluate_inspection_report(
-            raw_report,
-            worker_blender_version=self.settings.modal_blender_version,
-            max_frames=self.settings.max_frames,
-            max_resolution_width=self.settings.max_resolution_width,
-            max_resolution_height=self.settings.max_resolution_height,
-            max_samples=self.settings.max_samples,
-        )
         job.inspection_json = evaluation.normalized_report
-        job.frame_start = evaluation.normalized_report["frame_start"]
-        job.frame_end = evaluation.normalized_report["frame_end"]
+        job.frame_start = frame_start
+        job.frame_end = frame_end
 
         if evaluation.accepted:
             transition_job(job, JobStatus.INSPECTED)
@@ -446,27 +460,50 @@ class JobService:
         await self.session.commit()
         await self.session.refresh(job)
 
-        payload = await self._build_preview_payload(
-            job=job,
-            sample_frames=sample_frames,
-            effective_format=effective_format,
-            is_still_image=is_still,
-        )
         try:
-            provider_job_id = await self.render_provider.submit_render(payload)
+            payload = await self._build_preview_payload(
+                job=job,
+                sample_frames=sample_frames,
+                effective_format=effective_format,
+                is_still_image=is_still,
+            )
+            await self._submit_and_record(job, payload)
         except Exception as exc:
-            transition_job(
-                job,
-                JobStatus.FAILED,
-                error_message="Falha ao iniciar o worker de prévia.",
+            await self.jobs.claim_transition(
+                job_id=job_id,
+                from_status=JobStatus.PREVIEWING,
+                to_status=JobStatus.FAILED,
+                extra_values={"error_message": "Falha ao iniciar o worker de prévia."},
             )
             await self.session.commit()
-            logger.exception("Failed to submit preview render for job %s", job.id)
+            await self.session.refresh(job)
+            logger.exception("Failed to submit preview render for job %s", job_id)
             raise DomainError("Falha ao iniciar o worker de prévia.") from exc
-
-        job.provider_job_id = provider_job_id
-        await self.session.commit()
         return job
+
+    async def _submit_and_record(self, job: RenderJob, payload: WorkerRenderPayload) -> None:
+        """Submit to the provider and store its job id, cancelling if the id cannot be saved.
+
+        Without the saved id nobody could poll or cancel that worker later, so an unrecorded
+        submission is treated as a failed one.
+        """
+        job_id = job.id
+        provider_job_id = await self.render_provider.submit_render(payload)
+        try:
+            await self.session.execute(
+                update(RenderJob)
+                .where(RenderJob.id == job_id)
+                .values(provider_job_id=provider_job_id, error_message=None)
+            )
+            await self.session.commit()
+            await self.session.refresh(job)
+        except Exception:
+            await self.session.rollback()
+            try:
+                await self.render_provider.cancel(provider_job_id)
+            except Exception:
+                logger.exception("Could not cancel unrecorded worker %s", provider_job_id)
+            raise
 
     async def dispatch_full_render(self, job: RenderJob) -> RenderJob:
         """Atomically claim PAID -> QUEUED and dispatch full render reusing RENDERED frames.
@@ -474,7 +511,8 @@ class JobService:
         If provider dispatch fails transiently, rolls back status to PAID so the
         periodic ReconcileService can retry dispatch or issue an automatic refund.
         """
-        validate_transition(job.status, JobStatus.QUEUED, job_id=str(job.id))
+        job_id = job.id  # a rollback expires the ORM object, so keep the id apart
+        validate_transition(job.status, JobStatus.QUEUED, job_id=str(job_id))
         if not job.r2_input_key or not job.inspection_json or not job.max_budget_sec:
             raise DomainError("Job sem orçamento ou inspeção válidos para renderização completa.")
 
@@ -516,13 +554,13 @@ class JobService:
                 effective_format=effective_format,
                 is_still_image=is_still,
             )
-            provider_job_id = await self.render_provider.submit_render(payload)
+            await self._submit_and_record(job, payload)
         except Exception as exc:
             # Revert QUEUED -> PAID so the customer's paid job is recovered by ReconcileService
             # (retried or automatically refunded) instead of being lost in FAILED.
             await self.session.execute(
                 update(RenderJob)
-                .where(RenderJob.id == job.id)
+                .where(RenderJob.id == job_id)
                 .where(RenderJob.status == JobStatus.QUEUED.value)
                 .values(
                     status=JobStatus.PAID.value,
@@ -536,13 +574,10 @@ class JobService:
             await self.session.refresh(job)
             logger.exception(
                 "Failed to submit full render for paid job %s; reverted to PAID",
-                job.id,
+                job_id,
             )
             raise DomainError("Falha ao iniciar renderização completa.") from exc
 
-        job.provider_job_id = provider_job_id
-        job.error_message = None
-        await self.session.commit()
         return job
 
     async def _build_preview_payload(
@@ -726,6 +761,20 @@ class JobService:
         clean_key = validate_job_scoped_storage_key(job.id, payload.r2_clean_key)
         wm_key = validate_job_scoped_storage_key(job.id, payload.r2_watermarked_key)
 
+        # Late callbacks (cancelled or already finished worker) must not rewrite delivered frames.
+        already_rendered = existing_frame.status == FrameStatus.RENDERED.value
+        if job.status not in WORKER_ACTIVE_STATUSES or (
+            already_rendered and payload.status != FrameStatus.RENDERED.value
+        ):
+            logger.info(
+                "Ignored late frame callback for job %s frame %s (job=%s, frame=%s).",
+                job.id,
+                frame_number,
+                job.status,
+                existing_frame.status,
+            )
+            return existing_frame
+
         frame = await self.frames.upsert_frame(
             job_id=job.id,
             frame_number=frame_number,
@@ -743,7 +792,7 @@ class JobService:
         job_id: uuid.UUID,
         stage: str,
     ) -> RenderJob:
-        job = await self.jobs.get_by_id(job_id)
+        job = await self.jobs.get_for_update(job_id)
         if job is None:
             raise JobNotFoundError("Job de renderização não encontrado.")
         target = JobStatus(stage)
@@ -757,11 +806,26 @@ class JobService:
         job_id: uuid.UUID,
         payload: WorkerCompleteCallbackRequest,
     ) -> RenderJob:
-        job = await self.jobs.get_by_id(job_id, with_relations=True)
+        job = await self.jobs.get_for_update(job_id, with_relations=True)
         if job is None:
             raise JobNotFoundError("Job de renderização não encontrado.")
 
         output_zip_key = validate_job_scoped_storage_key(job.id, payload.output_zip_key)
+
+        # The callback must match the phase the job is in. Anything else is a repeated delivery
+        # or a worker that was already given up on, and must not change money or files.
+        expected_statuses = (
+            {JobStatus.PREVIEWING.value} if payload.mode == "preview" else FULL_RENDER_STATUSES
+        )
+        if job.status not in expected_statuses:
+            logger.warning(
+                "Ignored %s completion callback for job %s in status %s.",
+                payload.mode,
+                job.id,
+                job.status,
+            )
+            await self.session.commit()  # nothing changed; releases the row lock
+            return job
 
         if payload.mode == "preview":
             if payload.outcome == "COMPLETED":
@@ -773,11 +837,12 @@ class JobService:
                     for f in job.frames
                     if f.is_sample and f.status == FrameStatus.RENDERED.value
                 )
-                sample_times = [float(s) for s in payload.pure_render_sec_list] or [
+                measured = [float(s) for s in payload.pure_render_sec_list] or [
                     f.pure_render_sec
                     for f in job.frames
                     if f.is_sample and f.pure_render_sec is not None
                 ]
+                sample_times = [max(_MIN_PURE_RENDER_SEC, sec) for sec in measured]
                 if not sample_times:
                     transition_job(
                         job,
@@ -829,7 +894,14 @@ class JobService:
                 )
         else:
             # Full render completion
-            if payload.outcome == "COMPLETED":
+            if payload.outcome == "COMPLETED" and not output_zip_key:
+                # "Done" without a file to download is not a delivery: fail it so it is refunded.
+                transition_job(
+                    job,
+                    JobStatus.FAILED,
+                    error_message="O render terminou, mas o arquivo final não foi entregue.",
+                )
+            elif payload.outcome == "COMPLETED":
                 if job.status == JobStatus.QUEUED.value:
                     transition_job(job, JobStatus.RENDERING)
                 if job.status == JobStatus.RENDERING.value:

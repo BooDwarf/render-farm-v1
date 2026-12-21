@@ -39,6 +39,12 @@ ACTIVE_PROTECTED_JOB_STATUSES: frozenset[str] = frozenset(
     }
 )
 
+UNDELIVERED_STATUSES = (
+    JobStatus.FAILED.value,
+    JobStatus.EXPIRED.value,
+    JobStatus.PAUSED_BUDGET_CAP.value,
+)
+
 
 class JobRepository:
     def __init__(self, session: AsyncSession) -> None:
@@ -62,9 +68,21 @@ class JobRepository:
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
-    async def get_for_update(self, job_id: UUID) -> RenderJob | None:
-        """Fetch a RenderJob with row-level lock when supported (PostgreSQL)."""
-        stmt = select(RenderJob).where(RenderJob.id == job_id).with_for_update()
+    async def get_for_update(
+        self, job_id: UUID, *, with_relations: bool = False
+    ) -> RenderJob | None:
+        """Fetch the current row, locked until commit when supported (PostgreSQL)."""
+        stmt = (
+            select(RenderJob)
+            .where(RenderJob.id == job_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if with_relations:
+            stmt = stmt.options(
+                selectinload(RenderJob.frames),
+                selectinload(RenderJob.payments),
+            )
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
@@ -137,44 +155,55 @@ class JobRepository:
         result = await self.session.execute(stmt)
         return int(result.scalar_one())
 
-    async def list_expired_jobs(self, now: datetime) -> list[RenderJob]:
-        """List expired jobs eligible for retention purge, never deleting active/paid runs."""
+    async def list_expired_job_ids(self, now: datetime) -> list[UUID]:
+        """Ids of jobs past retention, never including active or paid runs."""
         excluded = set(ACTIVE_PROTECTED_JOB_STATUSES) | {JobStatus.EXPIRED.value}
         stmt = (
-            select(RenderJob)
-            .where(RenderJob.expires_at.is_not(None))
+            select(RenderJob.id)
             .where(RenderJob.expires_at < now)
             .where(RenderJob.status.not_in(excluded))
-            .options(selectinload(RenderJob.frames))
         )
-        result = await self.session.execute(stmt)
-        return list(result.scalars().all())
+        return list((await self.session.execute(stmt)).scalars().all())
 
-    async def list_jobs_by_statuses(
-        self,
-        statuses: list[str],
-        *,
-        with_relations: bool = True,
-    ) -> list[RenderJob]:
-        stmt = select(RenderJob).where(RenderJob.status.in_(statuses))
-        if with_relations:
-            stmt = stmt.options(
-                selectinload(RenderJob.frames),
-                selectinload(RenderJob.payments),
-            )
-        result = await self.session.execute(stmt)
-        return list(result.scalars().all())
+    async def claim_expired(self, *, job_id: UUID, now: datetime) -> bool:
+        """Mark a job EXPIRED only if it is still past retention and not active.
 
-    async def list_refundable_unfulfilled_jobs(self) -> list[RenderJob]:
-        """Find FAILED/EXPIRED direct-Pix jobs with an APPROVED payment and no delivered zip."""
+        A payment that lands after the job was listed renews expires_at and moves it to PAID,
+        so this UPDATE matches nothing and the customer's files are kept.
+        """
+        excluded = set(ACTIVE_PROTECTED_JOB_STATUSES) | {JobStatus.EXPIRED.value}
         stmt = (
-            select(RenderJob)
+            update(RenderJob)
+            .where(RenderJob.id == job_id)
+            .where(RenderJob.expires_at < now)
+            .where(RenderJob.status.not_in(excluded))
+            .values(status=JobStatus.EXPIRED.value, updated_at=now)
+            .execution_options(synchronize_session=False)
+        )
+        return (await self.session.execute(stmt)).rowcount == 1
+
+    async def list_unpurged_expired_job_ids(self) -> list[UUID]:
+        stmt = (
+            select(RenderJob.id)
+            .where(RenderJob.status == JobStatus.EXPIRED.value)
+            .where(RenderJob.storage_purged_at.is_(None))
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def list_ids_by_statuses(self, statuses: list[str]) -> list[UUID]:
+        stmt = (
+            select(RenderJob.id)
+            .where(RenderJob.status.in_(statuses))
+            .order_by(RenderJob.created_at.asc())
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def list_refundable_unfulfilled_job_ids(self) -> list[UUID]:
+        """Undelivered direct-Pix jobs (no zip at all) that still hold an APPROVED payment."""
+        stmt = (
+            select(RenderJob.id)
             .join(Payment, Payment.job_id == RenderJob.id)
-            .where(
-                RenderJob.status.in_(
-                    [JobStatus.FAILED.value, JobStatus.EXPIRED.value]
-                )
-            )
+            .where(RenderJob.status.in_(UNDELIVERED_STATUSES))
             .where(
                 or_(
                     RenderJob.payment_method.is_(None),
@@ -183,14 +212,12 @@ class JobRepository:
             )
             .where(RenderJob.r2_output_key.is_(None))
             .where(Payment.status == PaymentStatus.APPROVED.value)
-            .options(selectinload(RenderJob.payments))
             .distinct()
         )
-        result = await self.session.execute(stmt)
-        return list(result.scalars().all())
+        return list((await self.session.execute(stmt)).scalars().all())
 
-    async def list_refundable_credit_jobs(self) -> list[RenderJob]:
-        """Find credit-paid undelivered FAILED/EXPIRED or PAUSED_BUDGET_CAP jobs to refund."""
+    async def list_refundable_credit_job_ids(self) -> list[UUID]:
+        """Credit-paid jobs that were not (fully) delivered and have no refund entry yet."""
         refunded_job_ids = select(CreditLedgerEntry.job_id).where(
             CreditLedgerEntry.entry_type.in_(
                 [
@@ -201,25 +228,19 @@ class JobRepository:
             CreditLedgerEntry.job_id.is_not(None),
         )
         stmt = (
-            select(RenderJob)
+            select(RenderJob.id)
             .where(RenderJob.payment_method == PaymentMethod.CREDITS.value)
             .where(RenderJob.user_id.is_not(None))
             .where(
                 or_(
-                    (
-                        RenderJob.status.in_(
-                            [JobStatus.FAILED.value, JobStatus.EXPIRED.value]
-                        )
-                        & RenderJob.r2_output_key.is_(None)
-                    ),
+                    RenderJob.status.in_(UNDELIVERED_STATUSES)
+                    & RenderJob.r2_output_key.is_(None),
                     RenderJob.status == JobStatus.PAUSED_BUDGET_CAP.value,
                 )
             )
             .where(RenderJob.id.not_in(refunded_job_ids))
-            .options(selectinload(RenderJob.frames))
         )
-        result = await self.session.execute(stmt)
-        return list(result.scalars().all())
+        return list((await self.session.execute(stmt)).scalars().all())
 
     async def list_active_jobs_by_email(
         self,
@@ -381,6 +402,51 @@ class PaymentRepository:
         )
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
+
+    async def get_by_id(self, payment_id: UUID) -> Payment | None:
+        stmt = (
+            select(Payment)
+            .where(Payment.id == payment_id)
+            .execution_options(populate_existing=True)
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def list_stray_payment_ids(self) -> list[UUID]:
+        """Charges that did not pay for their job but may still hold the customer's money.
+
+        PENDING: the job moved on without this charge, so it might be paid later.
+        APPROVED: the job was settled by another charge or by credits, so this is a double payment.
+        """
+        settled_elsewhere = or_(
+            RenderJob.payment_method == PaymentMethod.CREDITS.value,
+            RenderJob.settled_payment_id.is_not(None)
+            & (RenderJob.settled_payment_id != Payment.id),
+        )
+        stmt = (
+            select(Payment.id)
+            .join(RenderJob, RenderJob.id == Payment.job_id)
+            .where(
+                or_(
+                    (Payment.status == PaymentStatus.PENDING.value)
+                    & (RenderJob.status != JobStatus.AWAITING_PAYMENT.value),
+                    (Payment.status == PaymentStatus.APPROVED.value) & settled_elsewhere,
+                )
+            )
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def has_other_received_payment(self, *, job_id: UUID, payment_id: UUID) -> bool:
+        stmt = (
+            select(func.count(Payment.id))
+            .where(Payment.job_id == job_id)
+            .where(Payment.id != payment_id)
+            .where(
+                Payment.status.in_(
+                    [PaymentStatus.APPROVED.value, PaymentStatus.REFUNDED.value]
+                )
+            )
+        )
+        return int((await self.session.execute(stmt)).scalar_one()) > 0
 
     async def count_for_job(self, job_id: UUID) -> int:
         stmt = select(func.count(Payment.id)).where(Payment.job_id == job_id)
@@ -637,9 +703,24 @@ class CreditTopupRepository:
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
-    async def list_pending_topups(self) -> list[CreditTopup]:
+    async def find_reusable_pending(
+        self, *, user_id: UUID, amount_centavos: int, gateway: str, now: datetime
+    ) -> CreditTopup | None:
         stmt = (
             select(CreditTopup)
+            .where(CreditTopup.user_id == user_id)
+            .where(CreditTopup.status == CreditTopupStatus.PENDING.value)
+            .where(CreditTopup.amount_centavos == amount_centavos)
+            .where(CreditTopup.gateway == gateway)
+            .where(CreditTopup.expires_at > now)
+            .order_by(CreditTopup.created_at.desc())
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def list_pending_topup_ids(self) -> list[UUID]:
+        stmt = (
+            select(CreditTopup.id)
             .where(CreditTopup.status == CreditTopupStatus.PENDING.value)
             .order_by(CreditTopup.created_at.asc())
         )

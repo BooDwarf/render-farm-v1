@@ -43,6 +43,7 @@ from app.db.models import (
     User,
 )
 from app.db.repositories import (
+    UNDELIVERED_STATUSES,
     CreditLedgerRepository,
     CreditTopupRepository,
     FrameRepository,
@@ -57,6 +58,7 @@ from app.services.job_service import JobService
 
 logger = logging.getLogger(__name__)
 
+ADMIN_KEY_PREFIX = "admin-adjust:"
 TOPUP_ACTIVE_POLLING_THRESHOLD_SECONDS = 15
 
 
@@ -240,18 +242,18 @@ class CreditService:
                 f"e {format_brl_from_cents(max_cents)}."
             )
 
+        # Lock the account so a double click waits here and then reuses the first charge.
+        await self.users.get_for_update(user.id)
         now = datetime.now(UTC)
-        # Reuse an active non-expired PENDING topup for the same user, amount, and gateway
-        existing_pending = await self.topups.list_pending_topups()
-        for candidate in existing_pending:
-            if (
-                candidate.user_id == user.id
-                and int(candidate.amount_centavos) == amount
-                and candidate.gateway == self.gateway.gateway_name
-                and candidate.expires_at is not None
-                and _as_utc(candidate.expires_at) > now
-            ):
-                return candidate
+        reusable = await self.topups.find_reusable_pending(
+            user_id=user.id,
+            amount_centavos=amount,
+            gateway=self.gateway.gateway_name,
+            now=now,
+        )
+        if reusable is not None:
+            await self.session.commit()
+            return reusable
 
         pix_ttl = timedelta(minutes=max(5, int(self.settings.pix_expiration_minutes)))
         expires_at = now + pix_ttl
@@ -377,6 +379,11 @@ class CreditService:
 
         status_result = await self.gateway.get_payment_status(topup.external_payment_id)
         if status_result.status == PaymentStatus.APPROVED.value:
+            if (
+                status_result.amount_cents is not None
+                and status_result.amount_cents < int(topup.amount_centavos)
+            ):
+                raise DomainError("Recarga aprovada com valor menor que o cobrado.")
             return await self.credit_topup_confirm(
                 topup.id,
                 paid_at=status_result.paid_at,
@@ -413,13 +420,13 @@ class CreditService:
         topup_id: UUID,
         user: User,
     ) -> TopupConfirmResult:
-        """Strictly development-only helper to approve a mock Pix credit topup."""
+        """Approve a mock Pix top-up. Refused wherever real payments are possible."""
         if (
-            self.settings.app_env != "development"
+            self.settings.app_env not in {"development", "demo"}
             or not isinstance(self.gateway, MockPixGateway)
         ):
             raise UnauthorizedJobAccessError(
-                "Simulação de aprovação de recarga disponível apenas em APP_ENV=development."
+                "Simulação de aprovação de recarga disponível apenas em desenvolvimento ou demo."
             )
         topup = await self.get_user_topup(topup_id=topup_id, user=user)
         if not topup.external_payment_id:
@@ -485,6 +492,7 @@ class CreditService:
                     user_id=user.id,
                     status=JobStatus.PAID.value,
                     payment_method=PaymentMethod.CREDITS.value,
+                    paid_at=now,
                     expires_at=renewed_exp,
                     updated_at=now,
                 )
@@ -567,10 +575,7 @@ class CreditService:
         desc = ""
         short_id = str(job.id)[:8]
 
-        if (
-            job.status in {JobStatus.FAILED.value, JobStatus.EXPIRED.value}
-            and not job.r2_output_key
-        ):
+        if job.status in UNDELIVERED_STATUSES and not job.r2_output_key:
             entry_type = CreditLedgerEntryType.JOB_REFUND.value
             refund_centavos = price_cents
             desc = (
@@ -640,13 +645,20 @@ class CreditService:
         """Append an idempotent ADMIN_ADJUSTMENT ledger entry for support operations."""
         amount = int(amount_centavos)
         clean_reason = reason.strip()
-        clean_key = idempotency_key.strip()
+        raw_key = idempotency_key.strip()
+        # Own namespace: an admin key can never collide with (and block) a job refund key.
+        clean_key = f"{ADMIN_KEY_PREFIX}{raw_key}"
         actor = admin_email.strip().lower()
         if amount == 0:
             raise DomainError("Ajuste administrativo não pode ser zero.")
         if not clean_reason:
             raise DomainError("Motivo do ajuste administrativo é obrigatório.")
-        if not clean_key:
+        max_adjust = int(self.settings.admin_adjust_max_centavos)
+        if abs(amount) > max_adjust:
+            raise DomainError(
+                f"Ajuste acima do limite de {format_brl_from_cents(max_adjust)} por operação."
+            )
+        if not raw_key:
             raise DomainError("Chave de idempotência é obrigatória.")
 
         existing = await self.ledger.get_by_idempotency_key(clean_key)

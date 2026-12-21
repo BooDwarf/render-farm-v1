@@ -41,7 +41,7 @@ class AdminJobsPageResponse(BaseModel):
 
 class AdminCreditAdjustmentRequest(BaseModel):
     amount_centavos: int
-    idempotency_key: str = Field(..., min_length=8, max_length=255)
+    idempotency_key: str = Field(..., min_length=8, max_length=200)
     reason: str = Field(..., min_length=3, max_length=1000)
 
 

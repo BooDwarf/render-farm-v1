@@ -41,7 +41,7 @@ from app.schemas.admin import (
 )
 from app.schemas.payment import CleanupResponse, ReconcileResponse
 from app.services.cleanup_service import CleanupService
-from app.services.credit_service import CreditService
+from app.services.credit_service import ADMIN_KEY_PREFIX, CreditService
 from app.services.reconcile_service import ReconcileResult, ReconcileService
 
 router = APIRouter(
@@ -52,6 +52,7 @@ router = APIRouter(
 
 
 STUCK_CANDIDATE_STATUSES = (
+    JobStatus.INSPECTING.value,
     JobStatus.PAID.value,
     JobStatus.QUEUED.value,
     JobStatus.RENDERING.value,
@@ -73,7 +74,10 @@ def _as_utc(value: datetime) -> datetime:
 def _is_stuck(job: RenderJob, settings, now: datetime) -> bool:
     age = now - _as_utc(job.updated_at)
     if job.status == JobStatus.PAID.value:
-        return age >= timedelta(seconds=settings.stuck_paid_seconds)
+        paid_age = now - _as_utc(job.paid_at or job.updated_at)
+        return paid_age >= timedelta(seconds=settings.stuck_paid_seconds)
+    if job.status == JobStatus.INSPECTING.value:
+        return age >= timedelta(seconds=settings.stuck_inspecting_seconds)
     if job.status in {
         JobStatus.QUEUED.value,
         JobStatus.RENDERING.value,
@@ -339,7 +343,7 @@ async def adjust_admin_credits(
         amount_centavos=int(entry.amount_centavos),
         balance_after_centavos=int(entry.balance_after_centavos),
         description=entry.description,
-        idempotency_key=entry.idempotency_key,
+        idempotency_key=entry.idempotency_key.removeprefix(ADMIN_KEY_PREFIX),
         created=result.created,
         created_at=entry.created_at,
     )

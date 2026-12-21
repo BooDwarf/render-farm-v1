@@ -98,6 +98,7 @@ class Settings(BaseSettings):
     max_output_zip_bytes: int = 4_800_000_000  # 4.8 GB (under S3/R2 5 GB single-PUT limit)
 
     # Reconciliation & Stuck-Job Recovery (seconds)
+    stuck_inspecting_seconds: int = 300
     stuck_paid_seconds: int = 120
     stuck_rendering_grace_seconds: int = 600
     stuck_previewing_grace_seconds: int = 300
@@ -160,6 +161,7 @@ class Settings(BaseSettings):
     credit_topup_min_centavos: int = 1000
     credit_topup_max_centavos: int = 200_000
     enable_card_payments: bool = False
+    admin_adjust_max_centavos: int = 200_000
 
     @field_validator("database_url", mode="before")
     @classmethod
@@ -197,6 +199,11 @@ class Settings(BaseSettings):
         if self.pricing_min_job_cents is not None:
             return int(self.pricing_min_job_cents)
         return max(100, round(self.min_price_brl * 100))
+
+    @property
+    def mock_payments_allowed(self) -> bool:
+        """Simulated Pix exists only where no real money can be involved."""
+        return self.app_env not in {"staging", "production"}
 
     @property
     def is_rate_limit_active(self) -> bool:

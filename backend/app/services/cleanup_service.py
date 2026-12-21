@@ -1,13 +1,24 @@
+"""Storage retention: expire old jobs, then delete their files.
+
+The order matters for money safety:
+1. claim_expired() moves the job to EXPIRED in one conditional UPDATE and commits. A payment
+   that arrives at the same moment makes the claim fail, so a paid job never loses its files.
+2. Only then are the files deleted. If storage fails, storage_purged_at stays NULL and the
+   next run tries again.
+
+The database row (filename, price, payment, delivery marker) is kept for the account history.
+"""
+
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import JobStatus, RenderJob
-from app.db.repositories import ACTIVE_PROTECTED_JOB_STATUSES, JobRepository
+from app.db.models import RenderJob
+from app.db.repositories import JobRepository
 from app.providers.storage.base import StorageProvider
-from app.services.state_machine import can_transition, transition_job
 
 logger = logging.getLogger(__name__)
 
@@ -35,13 +46,6 @@ def collect_job_storage_keys(job: RenderJob) -> list[str]:
 
 
 class CleanupService:
-    """Deletes expired non-active job artifacts (>24h) and marks jobs EXPIRED.
-
-    Storage files (.blend, frames, previews, .zip) are purged to keep storage costs near zero,
-    while the RenderJob database row and metadata (filename, frames, pricing, payment_method,
-    r2_output_key delivery marker) remain preserved permanently for account history.
-    """
-
     def __init__(self, *, session: AsyncSession, storage: StorageProvider) -> None:
         self.session = session
         self.storage = storage
@@ -49,48 +53,35 @@ class CleanupService:
 
     async def cleanup_expired_jobs(self, *, now: datetime | None = None) -> CleanupResult:
         current = now or datetime.now(UTC)
-        expired_jobs = await self.jobs.list_expired_jobs(current)
-        if not expired_jobs:
-            return CleanupResult(expired_jobs_count=0, deleted_objects_count=0, expired_job_ids=[])
+
+        expired_ids: list[str] = []
+        for job_id in await self.jobs.list_expired_job_ids(current):
+            if await self.jobs.claim_expired(job_id=job_id, now=current):
+                expired_ids.append(str(job_id))
+            await self.session.commit()
 
         total_deleted = 0
-        expired_ids: list[str] = []
+        for job_id in await self.jobs.list_unpurged_expired_job_ids():
+            try:
+                total_deleted += await self._purge_files(job_id, now=current)
+            except Exception:
+                await self.session.rollback()
+                logger.exception("Could not delete files of expired job %s; will retry.", job_id)
 
-        for job in expired_jobs:
-            # Extra defense-in-depth: never purge active/paid jobs in flight
-            if job.status in ACTIVE_PROTECTED_JOB_STATUSES:
-                continue
-
-            # 1. Delete all explicitly tracked keys (including any legacy/custom key paths)
-            keys = collect_job_storage_keys(job)
-            deleted_for_job = 0
-            if keys:
-                deleted_for_job += await self.storage.delete_objects(keys)
-
-            # 2. Delete by prefix jobs/{id}/ to purge orphaned uploads, partial frames, etc.
-            deleted_for_job += await self.storage.delete_prefix(f"jobs/{job.id}/")
-            total_deleted += deleted_for_job
-
-            if can_transition(job.status, JobStatus.EXPIRED):
-                transition_job(job, JobStatus.EXPIRED)
-            else:
-                transition_job(
-                    job,
-                    JobStatus.FAILED,
-                    error_message="Job expirado após período de retenção de 24h.",
-                )
-                transition_job(job, JobStatus.EXPIRED)
-
-            expired_ids.append(str(job.id))
-            logger.info(
-                "Expired job %s and deleted %s storage object(s).",
-                job.id,
-                deleted_for_job,
-            )
-
-        await self.session.commit()
         return CleanupResult(
             expired_jobs_count=len(expired_ids),
             deleted_objects_count=total_deleted,
             expired_job_ids=expired_ids,
         )
+
+    async def _purge_files(self, job_id: UUID, *, now: datetime) -> int:
+        job = await self.jobs.get_for_update(job_id, with_relations=True)
+        if job is None:
+            return 0
+        # Tracked keys first, then the whole jobs/<id>/ prefix for orphaned uploads.
+        deleted = await self.storage.delete_objects(collect_job_storage_keys(job))
+        deleted += await self.storage.delete_prefix(f"jobs/{job.id}/")
+        job.storage_purged_at = now
+        await self.session.commit()
+        logger.info("Expired job %s and deleted %s storage object(s).", job_id, deleted)
+        return deleted

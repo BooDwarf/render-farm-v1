@@ -200,6 +200,18 @@ class RenderJob(Base):
     provider_job_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    # Set only for one-click demo orders; points to backend/demo/scenes/<id>.
+    sample_scene_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    # Written once, in the same UPDATE that moves the job to PAID. paid_at never changes on
+    # retries (unlike updated_at) and settled_payment_id names the one Pix charge that paid.
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    settled_payment_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    # NULL on an EXPIRED job means its files still have to be deleted from storage.
+    storage_purged_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
     preview_requested_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, index=True
     )
