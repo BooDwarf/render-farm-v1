@@ -1,5 +1,9 @@
 # 02 — Structural Audit Findings
 
+> **Status em 2026-12-21:** os achados P0 deste documento e de `03-failure-traces.md` foram corrigidos. Os testes de
+> regressão estão em `backend/tests/test_money_safety.py` e `backend/tests/test_worker_cancel.py`. O texto abaixo
+> descreve o código como era na data da auditoria.
+
 ## Project Context (Confirmed from `audit/01-tooling-inventory.md` & Inspected Code)
 
 - **What the app does:** Self-serve Blender Cycles mini render farm. Users upload `.blend` files (web UI or Blender 4.2+/5.x add-on) to presigned storage, run headless Blender inspection and watermarked preview renders to compute a fixed BRL quote, pay via Pix (Mercado Pago) or pre-paid credits wallet, and download the rendered frames `.zip`.

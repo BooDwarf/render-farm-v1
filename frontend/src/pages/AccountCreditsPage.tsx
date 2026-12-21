@@ -17,8 +17,10 @@ import { KeyValueList } from "../components/ui/KeyValueList";
 import { Message } from "../components/ui/Message";
 import { PageShell } from "../components/ui/PageShell";
 import { Panel } from "../components/ui/Panel";
+import { useAppConfig } from "../context/AppConfigContext";
 import { useAuth } from "../context/AuthContext";
 import { formatBrlFromCents, formatDateTimeBr } from "../utils/format";
+import { canSimulatePayments } from "../utils/mockPayments";
 
 const PRESET_TOPUP_CENTAVOS = [2000, 5000, 10000];
 
@@ -30,6 +32,7 @@ const LEDGER_TYPE_LABEL_PT: Record<string, string> = {
   JOB_PARTIAL_REFUND: "Estorno parcial",
   CHARGEBACK_REVERSAL: "Reversão",
   ADMIN_ADJUSTMENT: "Ajuste",
+  DEMO_GRANT: "Créditos de demonstração",
 };
 
 function parseBrlInputToCentavos(raw: string): number | null {
@@ -51,6 +54,7 @@ function formatLedgerDelta(cents: number): string {
 
 export function AccountCreditsPage() {
   const { user, loading: authLoading, refreshUser, openAuthModal } = useAuth();
+  const { config } = useAppConfig();
 
   const [balanceCentavos, setBalanceCentavos] = useState<number>(
     user?.credit_balance_centavos ?? 0,
@@ -246,8 +250,7 @@ export function AccountCreditsPage() {
           <p className="eyebrow">Sua conta</p>
           <h1 className="h1">Créditos</h1>
           <p className="lead">
-            Entre com um código de 6 dígitos no e-mail para recarregar créditos e pagar renders em
-            1 clique.
+            Entre na sua conta para recarregar créditos e pagar renders em 1 clique.
           </p>
         </div>
 
@@ -258,7 +261,7 @@ export function AccountCreditsPage() {
             </p>
             <div className="actions">
               <Button type="button" variant="primary" onClick={() => openAuthModal()}>
-                Entrar com código no e-mail
+                {config.demo ? "Entrar com conta demo" : "Entrar com código no e-mail"}
               </Button>
             </div>
           </Panel>
@@ -271,7 +274,7 @@ export function AccountCreditsPage() {
     activeTopup !== null &&
     activeTopup.status === "PENDING" &&
     activeTopup.gateway === "mock" &&
-    (import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEV_MOCK_PAY === "true");
+    canSimulatePayments(config);
 
   const qrImageSrc = activeTopup?.qr_code_base64
     ? activeTopup.qr_code_base64.startsWith("data:")
@@ -365,7 +368,8 @@ export function AccountCreditsPage() {
 
                 <div className="actions actions--between">
                   <p className="caption">
-                    Quer outro valor? Cobranças Pix não pagas expiram sozinhas em 30 min sem custo.
+                    Quer outro valor? Cobranças Pix não pagas expiram sozinhas em{" "}
+                    {config.pix_expiration_minutes} min sem custo.
                   </p>
                   <Button
                     type="button"
@@ -457,11 +461,11 @@ export function AccountCreditsPage() {
           </Panel>
 
           {showDevMockStrip && (
-            <aside aria-label="Controles de desenvolvimento" className="devstrip">
-              <span>Modo de desenvolvimento · Pix simulado ativo para recarga</span>
+            <aside aria-label="Pagamento simulado" className="devstrip">
+              <span>Este Pix é simulado. Aprove aqui para receber os créditos, sem pagar nada.</span>
               <Button
                 type="button"
-                variant="secondary"
+                variant="primary"
                 loading={isMockApproving}
                 onClick={() => void handleMockApprove()}
               >
@@ -472,7 +476,7 @@ export function AccountCreditsPage() {
 
           <Panel>
             <div>
-              <h2 className="h2">Extrato do livro-razão</h2>
+              <h2 className="h2">Extrato</h2>
               <p className="caption">Registro imutável de todas as entradas, débitos e estornos.</p>
             </div>
 

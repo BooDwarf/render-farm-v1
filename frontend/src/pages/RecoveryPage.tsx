@@ -182,7 +182,7 @@ export function RecoveryPage() {
             ? "Links enviados por e-mail são de uso único. Solicite outro link abaixo."
             : recoveredJobs.length > 0
               ? "Os pedidos abaixo foram salvos neste navegador. Escolha qual deseja abrir."
-              : "Não há pedidos dentro do prazo de 24 horas para este e-mail."}
+              : "Não há pedidos ativos para este e-mail."}
         </p>
       </div>
 
@@ -220,12 +220,12 @@ export function RecoveryPage() {
           {!error && recoveredJobs.length === 0 && (
             <div className="space-y-4">
               <Message variant="info">
-                Arquivos enviados e quadros finais são removidos automaticamente 24 horas após a
-                conclusão do render.
+                Arquivos enviados e quadros finais são removidos automaticamente ao fim do prazo de cada
+                pedido.
               </Message>
               <div className="actions">
                 <Button type="button" variant="primary" onClick={() => navigate("/")}>
-                  Iniciar novo envio
+                  Fazer novo pedido
                 </Button>
               </div>
             </div>

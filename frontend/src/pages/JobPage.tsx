@@ -23,8 +23,10 @@ import { Button, LinkButton } from "../components/ui/Button";
 import { Message } from "../components/ui/Message";
 import { type MobileBarConfig, PageShell } from "../components/ui/PageShell";
 import { Panel } from "../components/ui/Panel";
+import { useAppConfig } from "../context/AppConfigContext";
 import { useAuth } from "../context/AuthContext";
 import { formatBrlFromCents } from "../utils/format";
+import { canSimulatePayments } from "../utils/mockPayments";
 import { saveRecentJob } from "../utils/recentJobs";
 
 const POLLING_STATUSES = new Set([
@@ -42,6 +44,7 @@ export function JobPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const { user, loading: authLoading, openAuthModal, refreshUser } = useAuth();
+  const { config } = useAppConfig();
   const navState = location.state as { initialError?: string } | null;
 
   const tokenFromUrl = extractTokenFromLocation(location.hash, location.search);
@@ -255,7 +258,7 @@ export function JobPage() {
                 </Button>
               )}
               <Button type="button" variant="primary" onClick={() => navigate("/")}>
-                Iniciar novo envio
+                Fazer novo pedido
               </Button>
             </div>
           </Panel>
@@ -272,7 +275,7 @@ export function JobPage() {
   const showDevMockStrip =
     hasActivePendingPix &&
     paymentForCheckout?.gateway === "mock" &&
-    (import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEV_MOCK_PAY === "true");
+    canSimulatePayments(config);
 
   const totalFrames = job.frames.length || job.inspection?.total_frames || 0;
 
@@ -324,11 +327,11 @@ export function JobPage() {
   }
 
   const devStripNode = showDevMockStrip ? (
-    <aside aria-label="Controles de desenvolvimento" className="devstrip">
-      <span>Modo de desenvolvimento · Pix simulado ativo</span>
+    <aside aria-label="Pagamento simulado" className="devstrip">
+      <span>Este Pix é simulado. Aprove aqui para continuar, sem pagar nada.</span>
       <Button
         type="button"
-        variant="secondary"
+        variant="primary"
         loading={isMockApproving}
         onClick={handleMockApprove}
       >
@@ -347,7 +350,7 @@ export function JobPage() {
           isStartingPreview={isStartingPreview}
           actionError={actionError}
           onStartPreview={handleStartPreview}
-          onStartNewUpload={() => navigate("/")}
+          onStartNewUpload={() => navigate("/#comecar")}
         />
       )}
 
@@ -396,7 +399,7 @@ export function JobPage() {
           job={job}
           shareUrl={shareUrl}
           accessToken={token}
-          onStartNewUpload={() => navigate("/")}
+          onStartNewUpload={() => navigate("/#comecar")}
         />
       )}
     </PageShell>

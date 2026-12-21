@@ -17,11 +17,9 @@ test("390x844 home, authentication, and mobile credit ledger remain usable", asy
 }) => {
   await page.goto("/");
   await expect(page.getByRole("heading", { name: /Seu \.blend renderizado/ })).toBeVisible();
-  const mobileHowTo = page.locator("details.howto-mobile");
-  await expect(mobileHowTo).toBeVisible();
-  await expect(mobileHowTo).not.toHaveAttribute("open", "");
-  await mobileHowTo.getByText("Como funciona", { exact: true }).click();
-  await expect(mobileHowTo).toHaveAttribute("open", "");
+  await page.getByRole("button", { name: "Abrir menu" }).click();
+  await expect(page.getByRole("navigation", { name: "Menu" })).toBeVisible();
+  await page.getByRole("button", { name: "Fechar menu" }).click();
   await expectNoHorizontalOverflow(page);
 
   const email = uniqueEmail("mobile");
@@ -31,7 +29,7 @@ test("390x844 home, authentication, and mobile credit ledger remain usable", asy
   await page.getByRole("button", { name: "R$ 20,00" }).click();
   await page.getByRole("button", { name: "Gerar Pix de recarga" }).click();
   await page
-    .getByRole("complementary", { name: "Controles de desenvolvimento" })
+    .getByRole("complementary", { name: "Pagamento simulado" })
     .getByRole("button", { name: "Simular aprovação" })
     .click();
 

@@ -23,8 +23,8 @@ export default {
         "focus-ring": "var(--focus-ring)",
       },
       fontFamily: {
-        sans: ['"Geist"', '"Instrument Sans"', "system-ui", "sans-serif"],
-        mono: ['"Geist Mono"', "ui-monospace", "Menlo", "monospace"],
+        sans: ['"Geist Variable"', "system-ui", "sans-serif"],
+        mono: ['"Geist Mono Variable"', "ui-monospace", "Menlo", "monospace"],
       },
       borderRadius: {
         bar: "2px",

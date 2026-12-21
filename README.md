@@ -1,23 +1,55 @@
-# Mini Render Farm Self-Serve para Blender (Cycles) — v1.0
+# RenderFarm
 
-Plataforma web self-serve de renderização sob demanda focada exclusivamente em **Blender (Cycles)** para o público brasileiro, com diagnóstico automático prévio, **teste que vira entrega**, pagamento instantâneo via **Pix** e custo fixo inicial R\$ 0.
-
----
-
-## Escopo Fechado da v1.0
-
-* **Upload direto via URL pré-assinada:** aceita exclusivamente arquivos `.blend` (até 1 GB) enviados diretamente ao Cloudflare R2 (ou storage local assinado HMAC em dev), com validação de *magic bytes* (`raw`, `gzip` e `zstd`).
-* **Diagnóstico headless seguro (`inspect.py`):** executa o Blender sempre com `--background --factory-startup --disable-autoexec`, validando motor `CYCLES`, versão do Blender (4.2+ / 5.x), câmera ativa, texturas externas não empacotadas (*Pack Resources*) e caches de física.
-* **Teste que vira entrega:** renderiza 2–3 frames espaçados limpos em resolução cheia para animações (ou prévia 25% para imagem estática), gera cópias leves JPEG com marca d'água (Pillow), precifica usando **apenas o tempo puro do Cycles** (descontando startup/BVH) e reaproveita os frames já prontos no render completo em `.zip`.
-* **1 GPU por job (`RenderProvider`):** `LocalRenderProvider` (Windows 11 + RTX 4050 com fallback `OPTIX → CUDA → CPU`) e `ModalRenderProvider` (Linux serverless no Modal.com com GPU `L4` / `L40S`), mantendo o worker 100% isolado sem credenciais de banco, storage master ou Pix.
-* **Pagamentos Pix resilientes (`PaymentGateway`):** `MockPixGateway` (dev/testes) + `MercadoPagoPixGateway` (Sandbox/Prod) com assinatura HMAC, tabela `webhook_events` idempotente, disparo atômico e polling ativo de fallback (> 15s).
-* **Overdraft = 0 e Retenção 24h:** teto rígido `max_budget_sec` (`PAUSED_BUDGET_CAP` preservando frames concluídos), rate limit de 2 prévias / 24h por e-mail ou IP no PostgreSQL e rotina de limpeza ativa (`EXPIRED`).
-
-> **Fora de escopo na v1.0:** EEVEE, SketchUp, V-Ray, Cinema 4D, 3ds Max, upload de `.zip`, render multi-GPU paralelo, failover entre provedores, `RunPodProvider`/`VastProvider` e assinaturas recorrentes.
-
-> **Add-on do Blender:** veja [`blender-addon/README.md`](blender-addon/README.md) para enviar cenas direto do Blender 4.2+ / 5.x (painel `N` → *RenderFarm*).
+**English summary.** A self-serve render farm for Blender (Cycles) artists in Brazil. You upload a `.blend`, the
+system inspects it, renders a few real frames, measures how long they take and turns that into a fixed price in
+BRL. After a Pix payment or a prepaid-credits payment, an isolated worker renders the rest and you download the
+frames. Built with FastAPI, SQLAlchemy (async), PostgreSQL, React, TypeScript and a Blender add-on. The public
+demo runs the same code with a simulated payment and three sample scenes.
 
 ---
+
+Render farm self-serve para artistas de Blender no Brasil: prévias reais, preço fechado em reais antes de pagar e
+entrega dos quadros em `.zip`.
+
+![Página inicial](docs/images/home.jpg)
+
+| Prévias e preço fechado | Resultado no navegador |
+| --- | --- |
+| ![Orçamento](docs/images/orcamento.jpg) | ![Resultado](docs/images/resultado.jpg) |
+
+## O que dá para fazer
+
+* **Enviar um `.blend`** pelo site ou direto do Blender, com o [add-on](blender-addon/README.md).
+* **Receber um diagnóstico** antes de pagar: câmera, texturas, motor de renderização, quadros e física.
+* **Ver prévias da própria cena.** Os quadros da prévia de uma animação já contam na entrega.
+* **Pagar um valor fechado** com Pix (Mercado Pago) ou com créditos pré-pagos.
+* **Acompanhar quadro a quadro**, assistir ao resultado no navegador e baixar o `.zip`.
+* **Receber o dinheiro de volta sem pedir** quando o render falha.
+* **Operar o serviço** por um painel com receita, pedidos travados e rotinas de recuperação.
+
+## Rodar a demonstração
+
+É o mesmo código do serviço completo, com Pix simulado, sem e-mails e com cenas prontas. Não precisa de Blender,
+GPU nem PostgreSQL.
+
+```bash
+docker build -t renderfarm .
+docker run --rm -p 8000:8000 --env-file demo.env renderfarm
+```
+
+Abra `http://localhost:8000`. O arquivo [`demo.env`](demo.env) tem só valores de teste, para uso local.
+
+### Publicar de graça no Render
+
+1. Crie uma conta em [render.com](https://render.com) com o GitHub.
+2. Escolha **New > Blueprint**, selecione este repositório e clique em **Apply**. O [`render.yaml`](render.yaml)
+   já tem toda a configuração, e as chaves secretas são geradas pelo Render.
+
+No plano gratuito o site dorme depois de 15 minutos sem visitas, e a próxima visita espera cerca de um minuto.
+Os dados da demonstração somem quando o serviço reinicia.
+
+Para operar de verdade, com GPU, Mercado Pago e armazenamento em nuvem, siga
+[docs/DEPLOY-PRODUCTION.md](docs/DEPLOY-PRODUCTION.md).
 
 ## Arquitetura
 
@@ -45,9 +77,9 @@ flowchart LR
 
 ---
 
-## Máquina de Estados (`RenderJob`)
+## Estados de um pedido
 
-Transições inválidas lançam `InvalidStateTransitionError` (`HTTP 409`) — o status nunca é sobrescrito livremente:
+Transições inválidas lançam `InvalidStateTransitionError` (`HTTP 409`): o status nunca é sobrescrito livremente:
 
 ```mermaid
 stateDiagram-v2
@@ -99,89 +131,75 @@ stateDiagram-v2
 
 ---
 
-## Stack Tecnológica
+## Tecnologias
 
-| Camada | Tecnologia |
-| :--- | :--- |
-| **Backend API** | Python 3.11+ (testado em 3.13), FastAPI, Pydantic v2, SQLAlchemy 2 (async), Alembic |
-| **Banco de Dados** | PostgreSQL 16 (Docker Compose local / Neon Free em nuvem; SQLite in-memory para unit tests) |
-| **Storage** | Cloudflare R2 (API S3v4 via `boto3`) + `LocalStorageProvider` (URLs assinadas HMAC em dev) |
-| **Worker GPU** | Blender CLI headless (`LocalRenderProvider` Windows/Linux + `ModalRenderProvider` L4/L40S), Pillow, `httpx` |
-| **Pagamentos Pix** | `MockPixGateway` (dev/CI) + `MercadoPagoPixGateway` (Sandbox/Prod) |
-| **Frontend** | React 19, Vite 6, TypeScript, Tailwind CSS |
-| **Qualidade & CI** | `pytest`, `pytest-asyncio`, `ruff`, `tsc --noEmit`, GitHub Actions com `postgres:16` |
+| Parte | Tecnologia |
+| --- | --- |
+| API | Python 3.13, FastAPI, Pydantic 2, SQLAlchemy 2 assíncrono, Alembic |
+| Banco | PostgreSQL 16 em produção, SQLite na demonstração e nos testes |
+| Arquivos | Cloudflare R2 ou disco local, sempre por URLs assinadas |
+| Worker | Blender em linha de comando, local, no Modal ou em qualquer máquina com Docker |
+| Pagamento | Mercado Pago (Pix) ou simulador |
+| Site | React 19, TypeScript, Vite 6, Tailwind CSS 3 |
+| Testes | pytest, Playwright, ruff, GitHub Actions |
 
----
+## Rodar para desenvolver
 
-## Como Rodar Localmente (Windows PowerShell / Linux)
-
-### 1. Configurar variáveis de ambiente
-
-Copie os exemplos na raiz e no frontend:
+Você precisa de Python 3.13, Node 22, Docker (para o PostgreSQL) e Blender 4.2 ou mais novo.
 
 ```powershell
 Copy-Item .env.example .env
 Copy-Item frontend\.env.example frontend\.env
+docker compose up -d
 ```
 
-No arquivo `.env` da raiz, ajuste:
-* `DATABASE_URL`: conexão do **Neon Free** (formato `postgresql://...?sslmode=require` — normalizado automaticamente para `asyncpg`) **ou** deixe o padrão do Docker Compose (`docker compose up -d`).
-* `BLENDER_EXECUTABLE`: caminho completo do `blender.exe` no Windows (ex.: `C:\Program Files\Blender Foundation\Blender 5.3\blender.exe`) ou `blender` no Linux.
-* `STORAGE_PROVIDER=local`, `RENDER_PROVIDER=local`, `PAYMENT_GATEWAY=mock` para rodar 100% offline/local.
-
-### 2. Subir o Backend (Terminal 1)
+No `.env`, ajuste `BLENDER_EXECUTABLE` para o caminho do seu Blender. O resto já vem pronto para uso local.
 
 ```powershell
+# Terminal 1: API em http://localhost:8000
 Set-Location backend
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
-
-# Aplicar migrations no PostgreSQL (Neon ou Docker)
 alembic upgrade head
-
-# Subir API em http://localhost:8000
 uvicorn app.main:app --reload
-```
 
-### 3. Subir o Frontend (Terminal 2)
-
-```powershell
+# Terminal 2: site em http://localhost:5173
 Set-Location frontend
 npm install
 npm run dev
 ```
 
-Acesse **`http://localhost:5173`** no navegador.
+No Windows, `iniciar_local.bat` faz tudo isso de uma vez.
 
----
-
-## Testes, Lint e Limpeza 24h
+## Testes
 
 ```powershell
-# Backend (unitários + integração)
+# API, regras de dinheiro, worker e demonstração
 Set-Location backend
-.\.venv\Scripts\Activate.ps1
-pytest -v
-ruff check app worker alembic tests scripts
+pytest
+ruff check app worker alembic tests scripts demo
 
-# Rodar teste real contra PostgreSQL 16 (opcional local; automático no CI)
-$env:TEST_DATABASE_URL = "postgresql+asyncpg://renderfarm:renderfarm@localhost:5432/renderfarm"
-pytest tests/test_postgres_persistence.py -v
+# Add-on (usa um Blender de mentira)
+Set-Location ..\blender-addon
+pytest
 
-# Limpeza manual de jobs expirados (> 24h)
-python -m scripts.run_cleanup
-
-# Frontend (typecheck + build de produção)
+# Site: tipos, build e a demonstração inteira em um navegador
 Set-Location ..\frontend
-npx tsc --noEmit
 npm run build
+npm run test:demo
 ```
 
----
+Os testes de navegador com Blender de verdade (`npm run test:e2e`) pedem um banco descartável em
+`E2E_DATABASE_URL`. O teste do modo em lote do worker roda com `RUN_REAL_BLENDER=1`.
 
-## Architecture Decision Records (ADRs)
+## Para entender o código
 
-* [ADR 0001 — URLs Pré-Assinadas e Isolamento Estrito do Worker](docs/adr/0001-presigned-urls-and-worker-isolation.md)
-* [ADR 0002 — Reaproveitamento de Frames de Prévia e Precificação por Tempo Puro do Cycles](docs/adr/0002-preview-frame-reuse-and-pure-cycles-pricing.md)
-* [ADR 0003 — Webhooks Pix Idempotentes e Polling Ativo de Fallback](docs/adr/0003-idempotent-pix-webhooks-and-active-polling.md)
+Comece por [docs/COMO-O-CODIGO-FUNCIONA.md](docs/COMO-O-CODIGO-FUNCIONA.md), que segue um pedido do clique até o
+download.
+
+## Decisões de arquitetura (ADRs)
+
+* [ADR 0001: URLs Pré-Assinadas e Isolamento Estrito do Worker](docs/adr/0001-presigned-urls-and-worker-isolation.md)
+* [ADR 0002: Reaproveitamento de Frames de Prévia e Precificação por Tempo Puro do Cycles](docs/adr/0002-preview-frame-reuse-and-pure-cycles-pricing.md)
+* [ADR 0003: Webhooks Pix Idempotentes e Polling Ativo de Fallback](docs/adr/0003-idempotent-pix-webhooks-and-active-polling.md)

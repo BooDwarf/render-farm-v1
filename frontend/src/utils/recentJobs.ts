@@ -20,7 +20,7 @@ const STATUS_LABEL_PT: Record<JobStatus, string> = {
   INSPECTED: "Verificado",
   REJECTED: "Rejeitado",
   PREVIEWING: "Gerando prévias",
-  AWAITING_PAYMENT: "Aguardando Pix",
+  AWAITING_PAYMENT: "Aguardando pagamento",
   PAID: "Na fila",
   QUEUED: "Na fila",
   RENDERING: "Renderizando",
@@ -44,9 +44,9 @@ export function isRecentJobExpired(entry: RecentJobEntry, nowMs = Date.now()): b
 }
 
 export function formatTimeRemainingPt(expiresAt: string | null, nowMs = Date.now()): string {
-  if (!expiresAt) return "Prazo de 24 h";
+  if (!expiresAt) return "Prazo não definido";
   const parsed = Date.parse(expiresAt);
-  if (Number.isNaN(parsed)) return "Prazo de 24 h";
+  if (Number.isNaN(parsed)) return "Prazo não definido";
   const diffMs = parsed - nowMs;
   if (diffMs <= 0) return "Expirado";
   const totalMinutes = Math.max(1, Math.round(diffMs / 60_000));

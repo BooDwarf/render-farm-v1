@@ -43,7 +43,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setUser(me);
       return me;
     } catch {
-      setUser(null);
+      // getAuthMe already returns null for "not signed in". Anything else is a network or
+      // server hiccup, and signing the person out on screen for that would be wrong.
       return null;
     } finally {
       setLoading(false);

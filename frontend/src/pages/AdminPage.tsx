@@ -15,18 +15,26 @@ import { Input } from "../components/ui/Input";
 import { Message } from "../components/ui/Message";
 import { PageShell } from "../components/ui/PageShell";
 import { Panel } from "../components/ui/Panel";
+import { useAppConfig } from "../context/AppConfigContext";
 import { useAuth } from "../context/AuthContext";
 import { formatBrlFromCents, formatDateTimeBr, formatDurationSec } from "../utils/format";
 
 const JOB_STATUSES = [
   "",
+  "CREATED",
+  "UPLOADED",
+  "INSPECTING",
+  "INSPECTED",
+  "REJECTED",
+  "PREVIEWING",
+  "AWAITING_PAYMENT",
   "PAID",
   "QUEUED",
   "RENDERING",
   "PACKAGING",
-  "PREVIEWING",
-  "FAILED",
   "DONE",
+  "PAUSED_BUDGET_CAP",
+  "FAILED",
   "EXPIRED",
 ];
 
@@ -78,6 +86,9 @@ function newIdempotencyKey(): string {
 
 export function AdminPage() {
   const { user, loading: authLoading, openAuthModal } = useAuth();
+  const { config } = useAppConfig();
+  // The API also refuses these actions for demo visitors; hiding them avoids dead buttons.
+  const canOperate = !config.demo;
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [jobsPage, setJobsPage] = useState<AdminJobsPage | null>(null);
   const [draftFilters, setDraftFilters] = useState<AdminJobFilters>({});
@@ -271,11 +282,17 @@ export function AdminPage() {
             <ShieldAlert size={20} style={{ color: "var(--text-3)", flexShrink: 0 }} />
             <div>
               <h2 className="h2">Autenticação necessária</h2>
-              <p className="caption">O acesso é liberado somente para e-mails na lista administrativa.</p>
+              <p className="caption">
+                {config.demo
+                  ? "Na demonstração, qualquer conta demo pode ver o painel, sem alterar nada."
+                  : "O acesso é liberado somente para e-mails na lista administrativa."}
+              </p>
             </div>
           </div>
           <div className="actions">
-            <Button type="button" onClick={() => openAuthModal()}>Entrar com código no e-mail</Button>
+            <Button type="button" onClick={() => openAuthModal()}>
+              {config.demo ? "Entrar com conta demo" : "Entrar com código no e-mail"}
+            </Button>
           </div>
         </Panel>
       </PageShell>
@@ -327,6 +344,11 @@ export function AdminPage() {
             <RefreshCw size={15} /> Atualizar
           </Button>
         </div>
+        {!canOperate ? (
+          <p className="caption">
+            Somente leitura na demonstração. O servidor roda estas rotinas sozinho a cada minuto.
+          </p>
+        ) : (
         <div className="admin-bar">
           <Button type="button" variant="secondary" loading={maintenanceBusy === "reconcile"} disabled={maintenanceBusy !== null} onClick={() => void runMaintenance("reconcile")}>
             <Wrench size={15} /> Reconciliar pagamentos e jobs
@@ -335,6 +357,7 @@ export function AdminPage() {
             Executar limpeza de expirados
           </Button>
         </div>
+        )}
       </Panel>
 
       <Panel className="admin-section">
@@ -398,14 +421,16 @@ export function AdminPage() {
                       <td style={{ whiteSpace: "nowrap" }}>{formatDateTimeBr(job.updated_at)}</td>
                       <td style={{ textAlign: "right" }}>
                         <div className="admin-row-actions">
-                          {job.user_id && (
+                          {canOperate && job.user_id && (
                             <Button type="button" variant="ghost" onClick={() => prefillAdjust(job.user_id!)}>
                               Ajustar saldo
                             </Button>
                           )}
-                          <Button type="button" variant="secondary" loading={rowBusyId === job.id} disabled={rowBusyId !== null} onClick={() => void reconcileRow(job)}>
-                            Reconciliar
-                          </Button>
+                          {canOperate && (
+                            <Button type="button" variant="secondary" loading={rowBusyId === job.id} disabled={rowBusyId !== null} onClick={() => void reconcileRow(job)}>
+                              Reconciliar
+                            </Button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -424,7 +449,7 @@ export function AdminPage() {
         )}
       </Panel>
 
-      <Panel className="admin-section">
+      {canOperate && <Panel className="admin-section">
         <div>
           <h2 className="h2">Ajuste manual de créditos</h2>
           <p className="caption">Use valor positivo para crédito e negativo para débito. Cada envio usa uma chave idempotente.</p>
@@ -440,7 +465,7 @@ export function AdminPage() {
             <Button type="submit" loading={adjustBusy}>Registrar ajuste</Button>
           </div>
         </form>
-      </Panel>
+      </Panel>}
     </PageShell>
   );
 }

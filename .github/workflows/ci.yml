@@ -52,13 +52,26 @@ jobs:
           pip install -e ".[dev]"
 
       - name: Lint with ruff
-        run: ruff check app worker alembic tests scripts
+        run: ruff check app worker alembic tests scripts demo
 
       - name: Run Alembic migrations against PostgreSQL 16
         run: alembic upgrade head
 
       - name: Run pytest suite (including real PostgreSQL persistence tests)
         run: pytest -v
+
+      - name: Run the money tests again on PostgreSQL (row locks do not exist in SQLite)
+        env:
+          UNIT_TEST_DATABASE_URL: postgresql+asyncpg://renderfarm:renderfarm@localhost:5432/renderfarm_unit
+        run: |
+          PGPASSWORD=renderfarm createdb -h localhost -U renderfarm renderfarm_unit
+          pytest tests/test_money_safety.py tests/test_frente_c_credits_and_ledger.py
+
+      - name: Lint and test the Blender add-on
+        working-directory: blender-addon
+        run: |
+          ruff check .
+          pytest
 
   frontend:
     name: Frontend (Node 22 + Vite Build)
@@ -84,5 +97,41 @@ jobs:
       - name: TypeScript typecheck
         run: npx tsc --noEmit
 
+      - name: Typecheck browser tests
+        run: npm run typecheck:e2e
+
       - name: Production build
         run: npm run build
+
+      - name: Set up Python 3.13 for the demo server
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Order a render in the public demo, in a real browser
+        run: |
+          pip install -e ../backend
+          npx playwright install --with-deps chromium
+          npm run test:demo
+
+  container:
+    name: Website container
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build the image and open the demo
+        run: |
+          docker build -t renderfarm .
+          docker run --detach --name demo -p 8000:8000 --env-file demo.env renderfarm
+          for attempt in $(seq 30); do
+            curl --fail --silent http://localhost:8000/health && break
+            sleep 2
+          done
+          curl --fail --silent http://localhost:8000/api/v1/demo/scenes | grep giroscopio
+          curl --fail --silent http://localhost:8000/ | grep '<div id="root">'
+
+      - name: Container logs
+        if: failure()
+        run: docker logs demo

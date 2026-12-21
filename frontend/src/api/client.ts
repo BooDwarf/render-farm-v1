@@ -6,6 +6,7 @@ import type {
   AdminJobsPage,
   AdminOverview,
   AdminReconcileResult,
+  AppConfig,
   AuthUser,
   ClaimJobPayload,
   ConfirmUploadResponse,
@@ -21,12 +22,16 @@ import type {
   RecoveryExchangeResponse,
   RecoveryRequestEmailResponse,
   RequestOtpResponse,
+  SampleOrderResponse,
+  SampleScene,
   StartPreviewResponse,
   VerifyOtpResponse,
 } from "./types";
 import { getRecentJobToken } from "../utils/recentJobs";
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || "http://localhost:8000").replace(/\/+$/, "");
+// In production the API serves this site, so the default is the same origin.
+const DEFAULT_API_BASE = import.meta.env.DEV ? "http://localhost:8000" : "";
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || DEFAULT_API_BASE).replace(/\/+$/, "");
 
 export class ApiError extends Error {
   status: number;
@@ -64,7 +69,7 @@ async function requestJson<T>(
     });
   } catch {
     throw new ApiError(
-      "Não foi possível conectar à API do servidor. Verifique se o backend está em execução.",
+      "Não foi possível conectar ao servidor. Confira sua internet e tente de novo.",
       0,
     );
   }
@@ -85,7 +90,31 @@ async function requestJson<T>(
     throw new ApiError(detail, response.status);
   }
 
+  if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
+}
+
+export async function getAppConfig(): Promise<AppConfig> {
+  return requestJson<AppConfig>("/api/v1/config");
+}
+
+export async function listSampleScenes(): Promise<SampleScene[]> {
+  return requestJson<SampleScene[]>("/api/v1/demo/scenes");
+}
+
+export async function orderSampleScene(sceneId: string): Promise<SampleOrderResponse> {
+  return requestJson<SampleOrderResponse>(`/api/v1/demo/scenes/${sceneId}/order`, {
+    method: "POST",
+  });
+}
+
+export function sampleBlendUrl(sceneId: string): string {
+  return `${API_BASE}/api/v1/demo/scenes/${sceneId}/blend`;
+}
+
+/** Opens a throwaway demo account. The session arrives as a cookie. */
+export async function startDemoSession(): Promise<void> {
+  await requestJson<void>("/api/v1/demo/session", { method: "POST" });
 }
 
 export async function createJob(params: {

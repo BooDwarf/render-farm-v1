@@ -1,0 +1,52 @@
+# Render Blueprint for the public demo: https://render.com/docs/blueprint-spec
+# In the Render dashboard: New > Blueprint > choose this repository > Apply.
+#
+# The free plan has no permanent disk. A restart starts a clean demo, which is fine here:
+# accounts are throwaway and orders expire after a few hours anyway.
+services:
+  - type: web
+    name: renderfarm-demo
+    runtime: docker
+    plan: free
+    region: virginia
+    healthCheckPath: /health
+    autoDeployTrigger: checksPass
+    envVars:
+      # The public address comes from RENDER_EXTERNAL_URL, which Render sets by itself.
+      - key: APP_ENV
+        value: demo
+      - key: APP_DEBUG
+        value: "false"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: INTERNAL_CLEANUP_TOKEN
+        generateValue: true
+      - key: PORT
+        value: "8000"
+      - key: DEMO_INTERNAL_BASE_URL
+        value: http://127.0.0.1:8000
+      - key: DATABASE_URL
+        value: sqlite+aiosqlite:////data/demo.sqlite3
+      - key: STORAGE_PROVIDER
+        value: local
+      - key: LOCAL_STORAGE_DIR
+        value: /data/storage
+      - key: RENDER_PROVIDER
+        value: replay
+      - key: PAYMENT_GATEWAY
+        value: mock
+      - key: EMAIL_PROVIDER
+        value: none
+      - key: MAINTENANCE_INTERVAL_SECONDS
+        value: "60"
+      - key: JOB_EXPIRATION_HOURS
+        value: "3"
+      # Render sits behind Cloudflare, which puts the visitor's address in this header.
+      - key: CLIENT_IP_HEADER
+        value: cf-connecting-ip
+      - key: JOB_CREATE_RATE_LIMIT_MAX
+        value: "30"
+      - key: PREVIEW_RATE_LIMIT_MAX
+        value: "30"
+      - key: DAILY_GLOBAL_PREVIEW_LIMIT
+        value: "500"

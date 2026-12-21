@@ -145,7 +145,7 @@ def render_batch():
         frames = [int(n) for n in json.load(fh)]
     scene = bpy.context.scene
     if len(frames) > 1:
-        scene.cycles.use_persistent_data = True
+        scene.render.use_persistent_data = True
     for n in frames:
         try:
             scene.frame_set(n)
@@ -285,7 +285,7 @@ def build_batch_render_command(
 
     Same mandatory hardening flags as build_render_command. No --render-frame:
     the embedded batch driver loops over frames_file inside ONE process with
-    cycles.use_persistent_data enabled and writes into output_dir itself.
+    render.use_persistent_data enabled and writes into output_dir itself.
     """
     return [
         blender_executable,

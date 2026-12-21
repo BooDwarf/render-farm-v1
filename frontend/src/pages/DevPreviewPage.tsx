@@ -222,8 +222,8 @@ export function DevPreviewPage() {
       latest_payment: SAMPLE_PAYMENT,
     });
     const devStrip = (
-      <aside aria-label="Controles de desenvolvimento" className="devstrip">
-        <span>Modo de desenvolvimento · Pix simulado ativo</span>
+      <aside aria-label="Pagamento simulado" className="devstrip">
+        <span>Este Pix é simulado. Aprove aqui para continuar, sem pagar nada.</span>
         <Button
           type="button"
           variant="secondary"

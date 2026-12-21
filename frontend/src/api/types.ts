@@ -100,6 +100,8 @@ export interface JobFrameItem {
   is_sample: boolean;
   pure_render_sec: number | null;
   watermarked_url: string | null;
+  /** Finished frame without watermark; only sent once the order is delivered. */
+  image_url?: string | null;
 }
 
 export interface PixPayment {
@@ -146,6 +148,7 @@ export interface JobDetail {
   updated_at: string;
   frames: JobFrameItem[];
   latest_payment: PixPayment | null;
+  is_sample?: boolean;
 }
 
 export interface RecoveryRequestEmailResponse {
@@ -232,6 +235,7 @@ export interface CreditLedgerItem {
     | "JOB_PARTIAL_REFUND"
     | "CHARGEBACK_REVERSAL"
     | "ADMIN_ADJUSTMENT"
+    | "DEMO_GRANT"
     | string;
   amount_centavos: number;
   balance_after_centavos: number;
@@ -342,4 +346,37 @@ export interface AdminCreditAdjustment {
   idempotency_key: string;
   created: boolean;
   created_at: string;
+}
+
+/** Public server settings, so the site never repeats a limit or price by hand. */
+export interface AppConfig {
+  demo: boolean;
+  uploads_enabled: boolean;
+  max_upload_size_bytes: number;
+  max_frames: number;
+  retention_hours: number;
+  pix_expiration_minutes: number;
+  gpu_second_price_brl: number;
+  fixed_overhead_sec: number;
+  min_price_centavos: number;
+  budget_cap_multiplier: number;
+}
+
+export interface SampleScene {
+  id: string;
+  title: string;
+  description: string;
+  filename: string;
+  total_frames: number;
+  resolution_x: number;
+  resolution_y: number;
+  samples: number;
+  average_frame_seconds: number;
+}
+
+export interface SampleOrderResponse {
+  job_id: string;
+  access_token: string;
+  original_filename: string;
+  status: JobStatus;
 }

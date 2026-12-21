@@ -2,12 +2,13 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, rmSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { findBackendPython } from "./helpers/python.js";
 
 export default function globalSetup(): void {
   const here = dirname(fileURLToPath(import.meta.url));
   const frontend = resolve(here, "..");
   const backend = resolve(frontend, "..", "backend");
-  const python = resolve(backend, ".venv", "Scripts", "python.exe");
+  const python = findBackendPython(backend);
   const cache = resolve(here, ".cache");
   const storage = resolve(cache, "storage");
   const emails = resolve(storage, ".dev_emails.jsonl");

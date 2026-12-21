@@ -4,7 +4,7 @@ export function formatBytes(bytes: number): string {
   const idx = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
   const value = bytes / 1024 ** idx;
   const formatted =
-    idx === 0 ? String(Math.round(value)) : value.toFixed(1).replace(".", ",");
+    idx === 0 ? String(Math.round(value)) : value.toFixed(1).replace(/\.0$/, "").replace(".", ",");
   return `${formatted} ${units[idx]}`;
 }
 
@@ -24,7 +24,7 @@ export function formatSecondsPt(seconds: number | null | undefined): string {
 export function formatDurationSec(seconds: number | null | undefined): string {
   if (seconds == null || Number.isNaN(seconds)) return "—";
   if (seconds < 60) {
-    return `${seconds.toFixed(1).replace(".", ",")} s`;
+    return `${seconds.toFixed(1).replace(/\.0$/, "").replace(".", ",")} s`;
   }
   const mins = Math.floor(seconds / 60);
   const remSec = Math.round(seconds % 60);
@@ -44,4 +44,13 @@ export function formatDateTimeBr(isoString: string | null | undefined): string {
     dateStyle: "short",
     timeStyle: "short",
   }).format(date);
+}
+
+export function formatHoursPt(hours: number): string {
+  return hours === 1 ? "1 hora" : `${hours} horas`;
+}
+
+/** "5.3.31" becomes "5.3": the last number in a .blend is an internal file revision. */
+export function formatBlenderVersion(version: string): string {
+  return version.split(".").slice(0, 2).join(".");
 }

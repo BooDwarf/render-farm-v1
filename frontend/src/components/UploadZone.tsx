@@ -9,8 +9,9 @@ import {
   startPreview,
   uploadToPresignedUrl,
 } from "../api/client";
+import { useAppConfig } from "../context/AppConfigContext";
 import { useAuth } from "../context/AuthContext";
-import { formatBytes } from "../utils/format";
+import { formatBytes, formatHoursPt } from "../utils/format";
 import { saveRecentJob } from "../utils/recentJobs";
 import {
   isTurnstileEnabled,
@@ -23,8 +24,6 @@ import { Input } from "./ui/Input";
 import { Message } from "./ui/Message";
 import { Panel } from "./ui/Panel";
 import { Progress } from "./ui/Progress";
-
-const MAX_FILE_SIZE_BYTES = 1_073_741_824; // 1 GB
 
 type UploadPhase =
   | "idle"
@@ -40,6 +39,8 @@ interface UploadZoneProps {
 
 export function UploadZone({ onJobReady }: UploadZoneProps) {
   const { user } = useAuth();
+  const { config } = useAppConfig();
+  const sizeLimit = formatBytes(config.max_upload_size_bytes);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const turnstileRef = useRef<TurnstileWidgetHandle | null>(null);
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
@@ -82,9 +83,9 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
       setError("O arquivo selecionado está vazio.");
       return;
     }
-    if (file.size > MAX_FILE_SIZE_BYTES) {
+    if (file.size > config.max_upload_size_bytes) {
       setSelectedFile(null);
-      setError(`O arquivo tem ${formatBytes(file.size)} e ultrapassa o limite de 1 GB.`);
+      setError(`O arquivo tem ${formatBytes(file.size)} e ultrapassa o limite de ${sizeLimit}.`);
       return;
     }
     setSelectedFile(file);
@@ -232,7 +233,7 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
             <p className="label">Etapa 1 de 5 · Envio</p>
             <h2 className="h2">Comece pela sua cena</h2>
           </div>
-          <span className="panel-heading__meta">.blend · até 1 GB</span>
+          <span className="panel-heading__meta">.blend · até {sizeLimit}</span>
         </div>
 
         <div className="space-y-3">
@@ -298,7 +299,8 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
             )}
           </div>
 
-          <p className="caption">Até 1 GB · Apenas Cycles · Arquivos removidos após 24 h</p>
+          <p className="caption">Até {sizeLimit} · Apenas Cycles · Arquivos removidos após{" "}
+            {formatHoursPt(config.retention_hours)}</p>
         </div>
 
         <Input

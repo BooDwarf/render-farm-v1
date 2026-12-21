@@ -2,8 +2,15 @@ import { X } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import type { JobDetail, JobFrameItem } from "../api/types";
+import { useAppConfig } from "../context/AppConfigContext";
 import { useAuth } from "../context/AuthContext";
-import { formatBrlFromCents, formatDurationSec, formatSecondsPt } from "../utils/format";
+import {
+  formatBlenderVersion,
+  formatBrlFromCents,
+  formatDurationSec,
+  formatHoursPt,
+  formatSecondsPt,
+} from "../utils/format";
 import { Button } from "./ui/Button";
 import { KeyValueList } from "./ui/KeyValueList";
 import { Message } from "./ui/Message";
@@ -29,6 +36,7 @@ export function PreviewApproval({
   onPayWithCredits,
 }: PreviewApprovalProps) {
   const { user } = useAuth();
+  const { config } = useAppConfig();
   const [zoomFrame, setZoomFrame] = useState<JobFrameItem | null>(null);
 
   const isPreviewing = job.status === "PREVIEWING";
@@ -50,7 +58,7 @@ export function PreviewApproval({
   const sceneSummaryLine = report
     ? [
         report.render_engine === "CYCLES" ? "Cycles" : report.render_engine,
-        `Blender ${report.file_blender_version || report.blender_version}`,
+        `Blender ${formatBlenderVersion(report.file_blender_version || report.blender_version)}`,
         effectiveResX && effectiveResY ? `${effectiveResX} × ${effectiveResY}` : null,
         totalFrames === 1 ? "1\u00A0quadro" : `${totalFrames}\u00A0quadros`,
       ]
@@ -265,7 +273,8 @@ export function PreviewApproval({
                   </p>
                 ) : (
                   <p className="caption">
-                    Liberação automática após o Pix. Arquivos disponíveis por 24 h.
+                    Liberação automática após o Pix. Arquivos disponíveis por{" "}
+                    {formatHoursPt(config.retention_hours)}.
                   </p>
                 )}
               </>

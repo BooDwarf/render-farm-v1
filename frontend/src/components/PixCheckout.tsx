@@ -3,7 +3,8 @@ import type { ReactNode } from "react";
 import { useState } from "react";
 import type { JobDetail, PixPayment } from "../api/types";
 import { useAuth } from "../context/AuthContext";
-import { formatBrlFromCents } from "../utils/format";
+import { useAppConfig } from "../context/AppConfigContext";
+import { formatBrlFromCents, formatHoursPt } from "../utils/format";
 import { Button } from "./ui/Button";
 import { Message } from "./ui/Message";
 import { Panel } from "./ui/Panel";
@@ -35,6 +36,7 @@ export function PixCheckout({
   devStrip = null,
 }: PixCheckoutProps) {
   const { user } = useAuth();
+  const { config } = useAppConfig();
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
@@ -77,6 +79,8 @@ export function PixCheckout({
 
       <div className="layout layout--pix">
         <main className="layout__main">
+          {devStrip}
+
           <Panel>
             <div className="pix">
               <div className="pix__qr">
@@ -153,8 +157,6 @@ export function PixCheckout({
               {actionError && <Message variant="danger">{actionError}</Message>}
             </div>
           </Panel>
-
-          {devStrip}
         </main>
 
         <aside className="aside">
@@ -189,7 +191,7 @@ export function PixCheckout({
                 A confirmação do Pix é automática e inicia a renderização em seguida.
               </li>
               <li>
-                <strong>Entrega por 24 horas</strong>
+                <strong>Entrega por {formatHoursPt(config.retention_hours)}</strong>
                 Você acompanha quadro a quadro e baixa tudo pronto em .zip.
               </li>
             </ul>

@@ -19,7 +19,7 @@ test("guest orders with real Blender, mock Pix, and downloads the finished rende
 
   await page.getByRole("button", { name: "Aprovar e pagar com Pix" }).click();
   await expect(page.getByRole("heading", { name: "Pague com Pix" })).toBeVisible();
-  const devControls = page.getByRole("complementary", { name: "Controles de desenvolvimento" });
+  const devControls = page.getByRole("complementary", { name: "Pagamento simulado" });
   await devControls.getByRole("button", { name: "Simular aprovação" }).click();
 
   await expect(page.getByRole("heading", { name: "Concluído" })).toBeVisible({ timeout: 120_000 });

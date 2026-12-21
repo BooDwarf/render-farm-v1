@@ -11,6 +11,7 @@ Uploaded files never come here. They go to DEMO_UPLOAD_RENDER_PROVIDER, when one
 from __future__ import annotations
 
 import logging
+import shutil
 import threading
 import time
 import uuid
@@ -58,11 +59,14 @@ def make_replay_runner(
             raise RuntimeError("Render cancelado.")
         time.sleep(pause_sec)
         target = output_dir / f"frame_{frame_number:06d}.png"
-        with Image.open(scene.frame_path(frame_number)) as frame:
-            if scale < 1.0:
+        source = scene.frame_path(frame_number)
+        if scale < 1.0:
+            with Image.open(source) as frame:
                 size = (round(frame.width * scale), round(frame.height * scale))
-                frame = frame.resize(size, Image.Resampling.LANCZOS)
-            frame.save(target)
+                frame.resize(size, Image.Resampling.LANCZOS).save(target)
+        else:
+            # Copying the file as it is saves the demo server from compressing every PNG again.
+            shutil.copyfile(source, target)
         # Cycles time grows with the pixel count, so a 25% preview costs 1/16 of the full frame.
         seconds = scene.frame_seconds(frame_number) * scale**2
         return BlenderFrameRunResult(

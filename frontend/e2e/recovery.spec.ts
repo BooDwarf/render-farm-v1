@@ -11,7 +11,7 @@ test("recovery email restores an active guest job and its code is single-use", a
   const seeded = await seedJobToAwaitingPayment(request, email);
 
   await page.goto("/");
-  await page.getByRole("button", { name: "Retomar pedido" }).click();
+  await page.getByRole("banner").getByRole("button", { name: "Retomar pedido" }).click();
   const dialog = page.getByRole("dialog", { name: "Retomar pedido" });
   await dialog.getByLabel("E-mail usado no envio").fill(email);
   await dialog.getByRole("button", { name: "Enviar link de acesso" }).click();

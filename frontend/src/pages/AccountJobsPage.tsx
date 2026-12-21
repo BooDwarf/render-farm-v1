@@ -7,6 +7,7 @@ import { Button, LinkButton } from "../components/ui/Button";
 import { Message } from "../components/ui/Message";
 import { PageShell } from "../components/ui/PageShell";
 import { Panel } from "../components/ui/Panel";
+import { useAppConfig } from "../context/AppConfigContext";
 import { useAuth } from "../context/AuthContext";
 import { formatBrlFromCents, formatDateTimeBr } from "../utils/format";
 import { formatJobStatusLabelPt, formatTimeRemainingPt } from "../utils/recentJobs";
@@ -20,8 +21,8 @@ function formatPaymentMethodPt(method: string | null): string | null {
 function formatHistoryStatusPt(item: AccountJobItem): string {
   if (item.status === "EXPIRED") {
     return item.had_delivered_output
-      ? "Concluído (arquivos removidos após 24 h)"
-      : "Expirado (arquivos removidos após 24 h)";
+      ? "Concluído (arquivos removidos)"
+      : "Expirado (arquivos removidos)";
   }
   return formatJobStatusLabelPt(item.status);
 }
@@ -57,6 +58,7 @@ function formatFramesColumn(item: AccountJobItem): string {
 export function AccountJobsPage() {
   const navigate = useNavigate();
   const { user, loading: authLoading, openAuthModal } = useAuth();
+  const { config } = useAppConfig();
   const [page, setPage] = useState(1);
   const [data, setData] = useState<AccountJobsPageData | null>(null);
   const [loading, setLoading] = useState(false);
@@ -111,23 +113,22 @@ export function AccountJobsPage() {
           <p className="eyebrow">Sua conta</p>
           <h1 className="h1">Meus pedidos</h1>
           <p className="lead">
-            Entre com um código de 6 dígitos no e-mail para consultar todos os seus pedidos e
-            baixar arquivos disponíveis.
+            Entre na sua conta para consultar todos os seus pedidos e baixar arquivos disponíveis.
           </p>
         </div>
 
         <div style={{ marginTop: 32, maxWidth: 680 }}>
           <Panel>
             <p style={{ margin: 0, color: "var(--text-2)" }}>
-              O histórico dos seus pedidos permanece salvo mesmo depois que os arquivos expiram em
-              24 horas.
+              O histórico dos seus pedidos permanece salvo mesmo depois que os arquivos são
+              apagados.
             </p>
             <div className="actions">
-              <Button type="button" variant="secondary" onClick={() => navigate("/")}>
-                Novo envio
+              <Button type="button" variant="secondary" onClick={() => navigate("/#comecar")}>
+                Novo pedido
               </Button>
               <Button type="button" variant="primary" onClick={() => openAuthModal()}>
-                Entrar com código no e-mail
+                {config.demo ? "Entrar com conta demo" : "Entrar com código no e-mail"}
               </Button>
             </div>
           </Panel>
@@ -175,7 +176,7 @@ export function AccountJobsPage() {
                 Você ainda não tem pedidos vinculados a esta conta.
               </p>
               <div className="actions">
-                <Button type="button" variant="primary" onClick={() => navigate("/")}>
+                <Button type="button" variant="primary" onClick={() => navigate("/#comecar")}>
                   Enviar primeiro .blend
                 </Button>
               </div>

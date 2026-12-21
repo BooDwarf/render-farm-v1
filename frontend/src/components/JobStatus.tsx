@@ -4,8 +4,10 @@ import { Link } from "react-router-dom";
 import { ApiError, requestAuthOtp, verifyAuthOtp } from "../api/client";
 import type { ClaimJobPayload, JobDetail } from "../api/types";
 import { useAuth } from "../context/AuthContext";
-import { formatBrlFromCents, formatDateTimeBr, formatSecondsPt } from "../utils/format";
+import { useAppConfig } from "../context/AppConfigContext";
+import { formatBrlFromCents, formatDateTimeBr, formatHoursPt, formatSecondsPt } from "../utils/format";
 import { listRecentJobs } from "../utils/recentJobs";
+import { FramePlayer } from "./FramePlayer";
 import {
   isTurnstileEnabled,
   TURNSTILE_PENDING_MESSAGE,
@@ -45,6 +47,7 @@ export function JobStatusView({
   onStartNewUpload,
 }: JobStatusProps) {
   const { user, setUser } = useAuth();
+  const { config } = useAppConfig();
   const [linkCopied, setLinkCopied] = useState(false);
 
   // Post-delivery 10-second passwordless account CTA state (Tela 5b)
@@ -124,6 +127,10 @@ export function JobStatusView({
       : totalFrames > 0
         ? Math.round((renderedFrames / totalFrames) * 100)
         : 0;
+
+  const finishedFrames = job.frames.flatMap((frame) =>
+    frame.image_url ? [{ number: frame.frame_number, url: frame.image_url }] : [],
+  );
 
   const isDone = job.status === "DONE";
   const isPausedCap = job.status === "PAUSED_BUDGET_CAP";
@@ -205,6 +212,15 @@ export function JobStatusView({
             {/* Single allowed exclamation mark in the entire app */}
             {isDone && <Message variant="success">Renderização concluída!</Message>}
 
+            {finishedFrames.length > 0 && <FramePlayer frames={finishedFrames} />}
+
+            {job.is_sample && isActive && (
+              <p className="caption">
+                Cena de exemplo: os quadros já foram renderizados com o Blender e são entregues aqui
+                em ritmo acelerado. O tempo de cada quadro na tabela é o real.
+              </p>
+            )}
+
             {isPausedCap && (
               <Message variant="info">
                 O tempo máximo contratado foi atingido. Os quadros já finalizados foram preservados
@@ -220,7 +236,8 @@ export function JobStatusView({
 
             {isExpired && (
               <p style={{ margin: 0, color: "var(--text-2)" }}>
-                Os arquivos deste pedido foram excluídos automaticamente após o prazo de 24 horas.
+                Os arquivos deste pedido foram excluídos automaticamente após o prazo de{" "}
+                {formatHoursPt(config.retention_hours)}.
               </p>
             )}
 
@@ -233,7 +250,7 @@ export function JobStatusView({
             )}
 
             {job.frames.length > 0 && !isExpired && (
-              <div className="overflow-x-auto">
+              <div className="frames-table">
                 <table className="table">
                   <thead>
                     <tr>
@@ -317,7 +334,7 @@ export function JobStatusView({
             </div>
           </Panel>
 
-          {isDone && (!user || ctaStep === "done") && (
+          {isDone && !config.demo && (!user || ctaStep === "done") && (
             <section
               className="sidecard post-render-cta"
               aria-label="Salvar histórico da conta"
@@ -340,7 +357,7 @@ export function JobStatusView({
                       Guarde seu histórico sem senha
                     </h2>
                     <p style={{ margin: 0, fontSize: 14, lineHeight: "20px", color: "var(--text-2)" }}>
-                      Guarde seu histórico e ganhe agilidade nos próximos renders — crie sua conta
+                      Guarde seu histórico e ganhe agilidade nos próximos renders: crie sua conta
                       sem senha usando o e-mail deste pedido (
                       <span className="mono">{job.customer_email}</span>).
                     </p>
@@ -412,8 +429,8 @@ export function JobStatusView({
                 {(isDone ? totalFrames : renderedFrames) === 1 ? "quadro" : "quadros"}
               </p>
               <p className="quote__note">
-                Disponível até {formatDateTimeBr(job.expires_at)}. Os arquivos são removidos
-                automaticamente após 24 h.
+                Disponível até {formatDateTimeBr(job.expires_at)}. Depois disso os arquivos
+                são apagados.
               </p>
 
               <KeyValueList items={doneSummaryItems} />

@@ -1,6 +1,7 @@
 import { defineConfig, devices } from "@playwright/test";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { findBackendPython } from "./e2e/helpers/python.js";
 
 function loadLocalE2eEnv(): void {
   const path = resolve(process.cwd(), ".env.e2e");
@@ -52,6 +53,8 @@ const backendEnv = {
 
 export default defineConfig({
   testDir: "./e2e",
+  // The demo has its own server settings: playwright.demo.config.ts
+  testIgnore: /demo\.spec\.ts/,
   globalSetup: "./e2e/global-setup.ts",
   fullyParallel: false,
   workers: 1,
@@ -62,25 +65,25 @@ export default defineConfig({
   reporter: [["list"], ["html", { open: "never" }]],
   use: {
     baseURL: "http://127.0.0.1:5173",
+    launchOptions: { executablePath: process.env.E2E_CHROMIUM || undefined },
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
-    video: "retain-on-failure",
   },
   projects: [
     {
       name: "desktop-chromium",
-      testIgnore: /mobile\.spec\.ts/,
+      testIgnore: /(mobile|demo)\.spec\.ts/,
       use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 900 } },
     },
     {
       name: "mobile-chromium",
       testMatch: /mobile\.spec\.ts/,
-      use: { ...devices["iPhone 13"], viewport: { width: 390, height: 844 } },
+      use: { ...devices["Pixel 7"], viewport: { width: 390, height: 844 } },
     },
   ],
   webServer: [
     {
-      command: ".venv\\Scripts\\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8001",
+      command: `"${findBackendPython(backend)}" -m uvicorn app.main:app --host 127.0.0.1 --port 8001`,
       cwd: backend,
       env: backendEnv,
       url: "http://127.0.0.1:8001/health",

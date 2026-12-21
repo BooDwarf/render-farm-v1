@@ -16,7 +16,7 @@ test("passwordless account creates and approves a Pix credit top-up", async ({ p
   await page.getByRole("button", { name: "Gerar Pix de recarga" }).click();
   await expect(page.getByRole("heading", { name: "Pague o Pix de R$ 20,00" })).toBeVisible();
   await page
-    .getByRole("complementary", { name: "Controles de desenvolvimento" })
+    .getByRole("complementary", { name: "Pagamento simulado" })
     .getByRole("button", { name: "Simular aprovação" })
     .click();
 

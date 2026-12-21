@@ -1,6 +1,6 @@
 import { AlertCircle, AlertTriangle, Check, Loader2 } from "lucide-react";
 import type { JobDetail } from "../api/types";
-import { formatBytes } from "../utils/format";
+import { formatBlenderVersion, formatBytes } from "../utils/format";
 import { Button } from "./ui/Button";
 import { KeyValueList } from "./ui/KeyValueList";
 import { Message } from "./ui/Message";
@@ -55,7 +55,9 @@ export function InspectionReport({
     },
     {
       label: "Blender",
-      value: report ? report.file_blender_version || report.blender_version : "Verificando",
+      value: report
+        ? formatBlenderVersion(report.file_blender_version || report.blender_version)
+        : "Verificando",
     },
     {
       label: "Resolução",
@@ -127,7 +129,7 @@ export function InspectionReport({
       state: isCycles ? "ok" : "error",
       title: isCycles ? "Cycles detectado" : "Motor de renderização incompatível",
       detail: isCycles
-        ? `Blender ${report.file_blender_version || report.blender_version} · ${report.samples} amostras`
+        ? `Blender ${formatBlenderVersion(report.file_blender_version || report.blender_version)} · ${report.samples} amostras`
         : "Altere o motor da cena para Cycles nas propriedades de cena do Blender, salve e envie novamente.",
     },
     {
@@ -260,7 +262,7 @@ export function InspectionReport({
 
             <div className="actions actions--between">
               <Button type="button" variant="secondary" onClick={onStartNewUpload}>
-                Enviar outro arquivo
+                {job.is_sample ? "Escolher outra cena" : "Enviar outro arquivo"}
               </Button>
 
               {!isRejected && (
@@ -270,7 +272,7 @@ export function InspectionReport({
                   loading={isStartingPreview}
                   onClick={onStartPreview}
                 >
-                  Continuar
+                  Gerar prévias
                 </Button>
               )}
             </div>
