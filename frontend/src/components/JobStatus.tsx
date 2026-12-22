@@ -1,8 +1,21 @@
 import { Check, Download, Link2 } from "lucide-react";
-import { useState } from "react";
-import type { JobDetail } from "../api/types";
-import { formatBrlFromCents, formatDateTimeBr, formatSecondsPt } from "../utils/format";
+import { useRef, useState } from "react";
+import { Link } from "react-router-dom";
+import { ApiError, requestAuthOtp, verifyAuthOtp } from "../api/client";
+import type { ClaimJobPayload, JobDetail } from "../api/types";
+import { useAuth } from "../context/AuthContext";
+import { useAppConfig } from "../context/AppConfigContext";
+import { formatBrlFromCents, formatDateTimeBr, formatHoursPt, formatSecondsPt } from "../utils/format";
+import { listRecentJobs } from "../utils/recentJobs";
+import { FramePlayer } from "./FramePlayer";
+import {
+  isTurnstileEnabled,
+  TURNSTILE_PENDING_MESSAGE,
+  TurnstileWidget,
+  type TurnstileWidgetHandle,
+} from "./TurnstileWidget";
 import { Button, LinkButton } from "./ui/Button";
+import { Input } from "./ui/Input";
 import { KeyValueList } from "./ui/KeyValueList";
 import { Message } from "./ui/Message";
 import { Panel } from "./ui/Panel";
@@ -12,6 +25,7 @@ import { Stepper } from "./ui/Stepper";
 interface JobStatusProps {
   job: JobDetail;
   shareUrl: string | null;
+  accessToken?: string | null;
   onStartNewUpload: () => void;
 }
 
@@ -26,8 +40,84 @@ const HEADLINE_BY_STATUS: Record<string, string> = {
   EXPIRED: "Arquivos removidos",
 };
 
-export function JobStatusView({ job, shareUrl, onStartNewUpload }: JobStatusProps) {
+export function JobStatusView({
+  job,
+  shareUrl,
+  accessToken = null,
+  onStartNewUpload,
+}: JobStatusProps) {
+  const { user, setUser } = useAuth();
+  const { config } = useAppConfig();
   const [linkCopied, setLinkCopied] = useState(false);
+
+  // Post-delivery 10-second passwordless account CTA state (Tela 5b)
+  const [ctaStep, setCtaStep] = useState<"idle" | "otp" | "done">("idle");
+  const [otpCode, setOtpCode] = useState("");
+  const [ctaBusy, setCtaBusy] = useState(false);
+  const [ctaError, setCtaError] = useState<string | null>(null);
+  const [ctaInfo, setCtaInfo] = useState<string | null>(null);
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const turnstileRef = useRef<TurnstileWidgetHandle | null>(null);
+
+  const handleSendQuickOtp = async () => {
+    setCtaError(null);
+    setCtaInfo(null);
+    if (isTurnstileEnabled() && !turnstileToken) {
+      setCtaError(TURNSTILE_PENDING_MESSAGE);
+      return;
+    }
+    setCtaBusy(true);
+    try {
+      const res = await requestAuthOtp(job.customer_email, turnstileToken);
+      setCtaInfo(res.message);
+      setCtaStep("otp");
+    } catch (err) {
+      setCtaError(
+        err instanceof ApiError
+          ? err.message
+          : "Não foi possível enviar o código agora. Tente novamente.",
+      );
+    } finally {
+      setCtaBusy(false);
+      turnstileRef.current?.reset();
+    }
+  };
+
+  const handleVerifyQuickOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCtaError(null);
+    const digits = otpCode.replace(/\D/g, "");
+    if (digits.length !== 6) {
+      setCtaError("Digite o código de 6 dígitos enviado para o seu e-mail.");
+      return;
+    }
+
+    const claimMap = new Map<string, string>();
+    for (const item of listRecentJobs()) {
+      claimMap.set(item.jobId, item.accessToken);
+    }
+    if (accessToken) {
+      claimMap.set(job.id, accessToken);
+    }
+    const claimJobs: ClaimJobPayload[] = Array.from(claimMap.entries()).map(
+      ([job_id, access_token]) => ({ job_id, access_token }),
+    );
+
+    setCtaBusy(true);
+    try {
+      const res = await verifyAuthOtp(job.customer_email, digits, claimJobs);
+      setUser(res.user);
+      setCtaStep("done");
+    } catch (err) {
+      setCtaError(
+        err instanceof ApiError
+          ? err.message
+          : "Não foi possível confirmar o código. Tente novamente.",
+      );
+    } finally {
+      setCtaBusy(false);
+    }
+  };
 
   const totalFrames = job.frames.length || job.inspection?.total_frames || 0;
   const renderedFrames = job.frames.filter((f) => f.status === "RENDERED").length;
@@ -37,6 +127,10 @@ export function JobStatusView({ job, shareUrl, onStartNewUpload }: JobStatusProp
       : totalFrames > 0
         ? Math.round((renderedFrames / totalFrames) * 100)
         : 0;
+
+  const finishedFrames = job.frames.flatMap((frame) =>
+    frame.image_url ? [{ number: frame.frame_number, url: frame.image_url }] : [],
+  );
 
   const isDone = job.status === "DONE";
   const isPausedCap = job.status === "PAUSED_BUDGET_CAP";
@@ -118,6 +212,15 @@ export function JobStatusView({ job, shareUrl, onStartNewUpload }: JobStatusProp
             {/* Single allowed exclamation mark in the entire app */}
             {isDone && <Message variant="success">Renderização concluída!</Message>}
 
+            {finishedFrames.length > 0 && <FramePlayer frames={finishedFrames} />}
+
+            {job.is_sample && isActive && (
+              <p className="caption">
+                Cena de exemplo: os quadros já foram renderizados com o Blender e são entregues aqui
+                em ritmo acelerado. O tempo de cada quadro na tabela é o real.
+              </p>
+            )}
+
             {isPausedCap && (
               <Message variant="info">
                 O tempo máximo contratado foi atingido. Os quadros já finalizados foram preservados
@@ -133,7 +236,8 @@ export function JobStatusView({ job, shareUrl, onStartNewUpload }: JobStatusProp
 
             {isExpired && (
               <p style={{ margin: 0, color: "var(--text-2)" }}>
-                Os arquivos deste pedido foram excluídos automaticamente após o prazo de 24 horas.
+                Os arquivos deste pedido foram excluídos automaticamente após o prazo de{" "}
+                {formatHoursPt(config.retention_hours)}.
               </p>
             )}
 
@@ -146,7 +250,7 @@ export function JobStatusView({ job, shareUrl, onStartNewUpload }: JobStatusProp
             )}
 
             {job.frames.length > 0 && !isExpired && (
-              <div className="overflow-x-auto">
+              <div className="frames-table">
                 <table className="table">
                   <thead>
                     <tr>
@@ -229,6 +333,91 @@ export function JobStatusView({ job, shareUrl, onStartNewUpload }: JobStatusProp
               </div>
             </div>
           </Panel>
+
+          {isDone && config.email_enabled && (!user || ctaStep === "done") && (
+            <section
+              className="sidecard post-render-cta"
+              aria-label="Salvar histórico da conta"
+            >
+              {ctaStep === "done" ? (
+                <div className="space-y-3">
+                  <Message variant="success">
+                    Conta confirmada. Este pedido foi salvo em Meus pedidos.
+                  </Message>
+                  <div>
+                    <Link to="/conta/pedidos" className="btn btn--secondary">
+                      Abrir Meus pedidos
+                    </Link>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  <div className="space-y-1">
+                    <h2 className="h2" style={{ marginBottom: 4 }}>
+                      Guarde seu histórico sem senha
+                    </h2>
+                    <p style={{ margin: 0, fontSize: 14, lineHeight: "20px", color: "var(--text-2)" }}>
+                      Guarde seu histórico e ganhe agilidade nos próximos renders: crie sua conta
+                      sem senha usando o e-mail deste pedido (
+                      <span className="mono">{job.customer_email}</span>).
+                    </p>
+                  </div>
+
+                  {ctaStep === "idle" ? (
+                    <div className="space-y-3">
+                      {ctaError && <Message variant="danger">{ctaError}</Message>}
+                      <div>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          loading={ctaBusy}
+                          onClick={() => void handleSendQuickOtp()}
+                        >
+                          Criar conta com 1 código no e-mail
+                        </Button>
+                      </div>
+                    </div>
+                  ) : (
+                    <form onSubmit={handleVerifyQuickOtp} className="space-y-3" noValidate>
+                      {ctaInfo && <Message variant="success">{ctaInfo}</Message>}
+                      <Input
+                        id="quick-otp-code"
+                        type="text"
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                        maxLength={6}
+                        label="Código de 6 dígitos"
+                        placeholder="000000"
+                        className="mono otp-input"
+                        value={otpCode}
+                        onChange={(e) => {
+                          setOtpCode(e.target.value.replace(/\D/g, "").slice(0, 6));
+                          if (ctaError) setCtaError(null);
+                        }}
+                        error={ctaError}
+                      />
+                      <div className="actions actions--between">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          style={{ paddingLeft: 0 }}
+                          disabled={ctaBusy}
+                          onClick={() => void handleSendQuickOtp()}
+                        >
+                          Reenviar código
+                        </Button>
+                        <Button type="submit" variant="primary" loading={ctaBusy}>
+                          Confirmar código
+                        </Button>
+                      </div>
+                    </form>
+                  )}
+
+                  <TurnstileWidget ref={turnstileRef} onToken={setTurnstileToken} />
+                </div>
+              )}
+            </section>
+          )}
         </main>
 
         <aside className="aside">
@@ -240,8 +429,8 @@ export function JobStatusView({ job, shareUrl, onStartNewUpload }: JobStatusProp
                 {(isDone ? totalFrames : renderedFrames) === 1 ? "quadro" : "quadros"}
               </p>
               <p className="quote__note">
-                Disponível até {formatDateTimeBr(job.expires_at)}. Os arquivos são removidos
-                automaticamente após 24 h.
+                Disponível até {formatDateTimeBr(job.expires_at)}. Depois disso os arquivos
+                são apagados.
               </p>
 
               <KeyValueList items={doneSummaryItems} />

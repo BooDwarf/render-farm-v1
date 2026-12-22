@@ -2,6 +2,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from app.api.deps import (
     DBSessionDep,
+    EmailProviderDep,
     JobServiceDep,
     PaymentGatewayDep,
     SettingsDep,
@@ -26,7 +27,7 @@ def _resolve_gateway_for_webhook(
     if normalized == "mercadopago":
         return MercadoPagoPixGateway(settings)
     if normalized == "mock":
-        if settings.app_env == "production":
+        if not settings.mock_payments_allowed:
             raise HTTPException(status_code=404, detail="Mock gateway disabled in production.")
         return MockPixGateway(settings)
     raise HTTPException(status_code=404, detail=f"Gateway '{gateway_name}' não suportado.")
@@ -40,6 +41,7 @@ async def _handle_webhook(
     default_gateway: PaymentGatewayDep,
     job_service: JobServiceDep,
     settings: SettingsDep,
+    email_provider: EmailProviderDep,
 ) -> WebhookAckResponse:
     gateway = _resolve_gateway_for_webhook(gateway_name, default_gateway, settings)
     payment_service = PaymentService(
@@ -47,6 +49,7 @@ async def _handle_webhook(
         gateway=gateway,
         job_service=job_service,
         settings=settings,
+        email_provider=email_provider,
     )
     raw_body = await request.body()
     result = await payment_service.process_webhook(
@@ -73,6 +76,7 @@ async def mercadopago_webhook(
     default_gateway: PaymentGatewayDep,
     job_service: JobServiceDep,
     settings: SettingsDep,
+    email_provider: EmailProviderDep,
 ) -> WebhookAckResponse:
     return await _handle_webhook(
         gateway_name="mercadopago",
@@ -81,6 +85,7 @@ async def mercadopago_webhook(
         default_gateway=default_gateway,
         job_service=job_service,
         settings=settings,
+        email_provider=email_provider,
     )
 
 
@@ -93,6 +98,7 @@ async def generic_pix_webhook(
     default_gateway: PaymentGatewayDep,
     job_service: JobServiceDep,
     settings: SettingsDep,
+    email_provider: EmailProviderDep,
 ) -> WebhookAckResponse:
     return await _handle_webhook(
         gateway_name=gateway,
@@ -101,4 +107,5 @@ async def generic_pix_webhook(
         default_gateway=default_gateway,
         job_service=job_service,
         settings=settings,
+        email_provider=email_provider,
     )

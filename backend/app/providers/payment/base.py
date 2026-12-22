@@ -19,6 +19,7 @@ class PixStatusResult:
     external_payment_id: str
     status: str  # PENDING | APPROVED | REFUNDED | EXPIRED
     paid_at: datetime | None = None
+    amount_cents: int | None = None  # amount the gateway reports, when it reports one
     raw_payload: dict[str, Any] = field(default_factory=dict)
 
 

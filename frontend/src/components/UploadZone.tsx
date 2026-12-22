@@ -1,5 +1,5 @@
 import { File, Upload } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ApiError,
   confirmUpload,
@@ -9,14 +9,21 @@ import {
   startPreview,
   uploadToPresignedUrl,
 } from "../api/client";
-import { formatBytes } from "../utils/format";
+import { useAppConfig } from "../context/AppConfigContext";
+import { useAuth } from "../context/AuthContext";
+import { formatBytes, formatHoursPt } from "../utils/format";
+import { saveRecentJob } from "../utils/recentJobs";
+import {
+  isTurnstileEnabled,
+  TURNSTILE_PENDING_MESSAGE,
+  TurnstileWidget,
+  type TurnstileWidgetHandle,
+} from "./TurnstileWidget";
 import { Button } from "./ui/Button";
 import { Input } from "./ui/Input";
 import { Message } from "./ui/Message";
 import { Panel } from "./ui/Panel";
 import { Progress } from "./ui/Progress";
-
-const MAX_FILE_SIZE_BYTES = 1_073_741_824; // 1 GB
 
 type UploadPhase =
   | "idle"
@@ -31,14 +38,25 @@ interface UploadZoneProps {
 }
 
 export function UploadZone({ onJobReady }: UploadZoneProps) {
+  const { user } = useAuth();
+  const { config } = useAppConfig();
+  const sizeLimit = formatBytes(config.max_upload_size_bytes);
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const [customerEmail, setCustomerEmail] = useState("");
+  const turnstileRef = useRef<TurnstileWidgetHandle | null>(null);
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [customerEmail, setCustomerEmail] = useState(user?.email ?? "");
   const [emailError, setEmailError] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [phase, setPhase] = useState<UploadPhase>("idle");
   const [uploadPercent, setUploadPercent] = useState(0);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (user?.email && !customerEmail) {
+      setCustomerEmail(user.email);
+    }
+  }, [user, customerEmail]);
 
   const validateAndPickFile = (file: File | null) => {
     setError(null);
@@ -65,9 +83,9 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
       setError("O arquivo selecionado está vazio.");
       return;
     }
-    if (file.size > MAX_FILE_SIZE_BYTES) {
+    if (file.size > config.max_upload_size_bytes) {
       setSelectedFile(null);
-      setError(`O arquivo tem ${formatBytes(file.size)} e ultrapassa o limite de 1 GB.`);
+      setError(`O arquivo tem ${formatBytes(file.size)} e ultrapassa o limite de ${sizeLimit}.`);
       return;
     }
     setSelectedFile(file);
@@ -89,6 +107,11 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
       return;
     }
 
+    if (isTurnstileEnabled() && !turnstileToken) {
+      setError(TURNSTILE_PENDING_MESSAGE);
+      return;
+    }
+
     try {
       setPhase("creating");
       setUploadPercent(0);
@@ -97,9 +120,20 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
         customerEmail: trimmedEmail,
         originalFilename: selectedFile.name,
         fileSizeBytes: selectedFile.size,
+        turnstileToken,
       });
+      // Turnstile tokens are single-use: always request a fresh one for the next attempt
+      turnstileRef.current?.reset();
 
       saveJobSession(created.job_id, created.access_token);
+      saveRecentJob({
+        jobId: created.job_id,
+        filename: created.original_filename,
+        status: created.status,
+        createdAt: new Date().toISOString(),
+        expiresAt: created.expires_at,
+        accessToken: created.access_token,
+      });
 
       setPhase("uploading");
       await uploadToPresignedUrl(
@@ -116,6 +150,14 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
 
       setPhase("inspecting");
       const inspected = await inspectJob(created.job_id, created.access_token);
+      saveRecentJob({
+        jobId: created.job_id,
+        filename: created.original_filename,
+        status: inspected.status,
+        createdAt: new Date().toISOString(),
+        expiresAt: created.expires_at,
+        accessToken: created.access_token,
+      });
 
       const report = inspected.inspection;
       const hasWarnings =
@@ -128,7 +170,15 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
       if (isCleanInspection) {
         setPhase("starting_preview");
         try {
-          await startPreview(created.job_id, created.access_token);
+          const started = await startPreview(created.job_id, created.access_token);
+          saveRecentJob({
+            jobId: created.job_id,
+            filename: created.original_filename,
+            status: started.status,
+            createdAt: new Date().toISOString(),
+            expiresAt: created.expires_at,
+            accessToken: created.access_token,
+          });
         } catch (previewErr) {
           const previewMsg =
             previewErr instanceof Error
@@ -142,6 +192,7 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
       onJobReady(created.job_id, created.access_token);
     } catch (err) {
       setPhase("idle");
+      turnstileRef.current?.reset();
       if (err instanceof ApiError) {
         setError(err.message);
       } else if (err instanceof Error) {
@@ -176,7 +227,15 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
 
   return (
     <form onSubmit={handleSubmit} noValidate>
-      <Panel>
+      <Panel className="upload-panel">
+        <div className="panel-heading">
+          <div>
+            <p className="label">Etapa 1 de 5 · Envio</p>
+            <h2 className="h2">Comece pela sua cena</h2>
+          </div>
+          <span className="panel-heading__meta">.blend · até {sizeLimit}</span>
+        </div>
+
         <div className="space-y-3">
           <div
             onDragOver={(e) => {
@@ -240,7 +299,8 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
             )}
           </div>
 
-          <p className="caption">Até 1 GB · Apenas Cycles · Arquivos removidos após 24 h</p>
+          <p className="caption">Até {sizeLimit} · Apenas Cycles · Arquivos removidos após{" "}
+            {formatHoursPt(config.retention_hours)}</p>
         </div>
 
         <Input
@@ -250,6 +310,11 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
           disabled={isBusy}
           label="Seu e-mail"
           placeholder="voce@estudio.com.br"
+          helper={
+            config.email_enabled
+              ? "Usamos seu e-mail para enviar o link de acompanhamento e avisar quando os quadros ficarem prontos."
+              : "Vai na cobrança do Pix. Este site não envia e-mails, então guarde o link do seu pedido."
+          }
           value={customerEmail}
           onChange={(e) => {
             setCustomerEmail(e.target.value);
@@ -261,6 +326,8 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
         {isBusy && <Progress label={phaseLabel[phase]} percent={progressPercent} />}
 
         {error && <Message variant="danger">{error}</Message>}
+
+        <TurnstileWidget ref={turnstileRef} onToken={setTurnstileToken} />
 
         <div className="actions">
           <Button type="submit" variant="primary" loading={isBusy}>

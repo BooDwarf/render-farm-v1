@@ -1,12 +1,15 @@
 import { Download, Loader2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 import {
   ApiError,
+  buildShareJobUrl,
   createPixPayment,
+  extractTokenFromLocation,
   getJob,
   loadJobToken,
   mockApprovePixPayment,
+  payJobWithCredits,
   saveJobSession,
   startPreview,
   syncPixPayment,
@@ -20,7 +23,11 @@ import { Button, LinkButton } from "../components/ui/Button";
 import { Message } from "../components/ui/Message";
 import { type MobileBarConfig, PageShell } from "../components/ui/PageShell";
 import { Panel } from "../components/ui/Panel";
+import { canSignIn, useAppConfig } from "../context/AppConfigContext";
+import { useAuth } from "../context/AuthContext";
 import { formatBrlFromCents } from "../utils/format";
+import { canSimulatePayments } from "../utils/mockPayments";
+import { saveRecentJob } from "../utils/recentJobs";
 
 const POLLING_STATUSES = new Set([
   "INSPECTING",
@@ -34,13 +41,15 @@ const POLLING_STATUSES = new Set([
 
 export function JobPage() {
   const { jobId } = useParams<{ jobId: string }>();
-  const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const location = useLocation();
+  const { user, loading: authLoading, openAuthModal, refreshUser } = useAuth();
+  const { config } = useAppConfig();
   const navState = location.state as { initialError?: string } | null;
 
-  const tokenFromUrl = searchParams.get("token");
+  const tokenFromUrl = extractTokenFromLocation(location.hash, location.search);
   const token = tokenFromUrl || (jobId ? loadJobToken(jobId) : null);
+  const canAuthorize = Boolean(token || user);
 
   const [job, setJob] = useState<JobDetail | null>(null);
   const [activePayment, setActivePayment] = useState<PixPayment | null>(null);
@@ -49,6 +58,8 @@ export function JobPage() {
 
   const [isStartingPreview, setIsStartingPreview] = useState(false);
   const [isCreatingPix, setIsCreatingPix] = useState(false);
+  const [isPayingWithCredits, setIsPayingWithCredits] = useState(false);
+  const [preferQuoteView, setPreferQuoteView] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [isMockApproving, setIsMockApproving] = useState(false);
   const [actionError, setActionError] = useState<string | null>(navState?.initialError ?? null);
@@ -57,14 +68,24 @@ export function JobPage() {
   useEffect(() => {
     if (jobId && tokenFromUrl) {
       saveJobSession(jobId, tokenFromUrl);
-      // Scrub ?token= from the address bar so the access token does not stay in browser history
+      // Scrub #token= and ?token= from the address bar so the secret never lingers in history
       window.history.replaceState(window.history.state, "", `/jobs/${jobId}`);
     }
   }, [jobId, tokenFromUrl]);
 
   const fetchJob = useCallback(async () => {
-    if (!jobId || !token) {
-      setLoadError("Link do pedido incompleto. Verifique se o endereço foi copiado por inteiro.");
+    if (!jobId) {
+      setLoadError("Link do pedido incompleto.");
+      setLoading(false);
+      return;
+    }
+    if (!token && authLoading) {
+      return;
+    }
+    if (!token && !user) {
+      setLoadError(
+        "Link do pedido incompleto. Verifique se o endereço foi copiado por inteiro ou entre na sua conta.",
+      );
       setLoading(false);
       return;
     }
@@ -72,6 +93,17 @@ export function JobPage() {
     try {
       const data = await getJob(jobId, token);
       setJob(data);
+      if (token) {
+        saveJobSession(data.id, token);
+        saveRecentJob({
+          jobId: data.id,
+          filename: data.original_filename,
+          status: data.status,
+          createdAt: data.created_at,
+          expiresAt: data.expires_at,
+          accessToken: token,
+        });
+      }
       if (data.latest_payment) {
         setActivePayment(data.latest_payment);
       }
@@ -85,7 +117,7 @@ export function JobPage() {
     } finally {
       setLoading(false);
     }
-  }, [jobId, token]);
+  }, [jobId, token, user, authLoading]);
 
   useEffect(() => {
     void fetchJob();
@@ -101,7 +133,7 @@ export function JobPage() {
   }, [job, activePayment, fetchJob]);
 
   const handleStartPreview = async () => {
-    if (!jobId || !token) return;
+    if (!jobId || !canAuthorize) return;
     setActionError(null);
     setIsStartingPreview(true);
     try {
@@ -115,13 +147,14 @@ export function JobPage() {
   };
 
   const handleGeneratePix = async () => {
-    if (!jobId || !token) return;
+    if (!jobId || !canAuthorize) return;
     setActionError(null);
     setSyncMessage(null);
     setIsCreatingPix(true);
     try {
       const payment = await createPixPayment(jobId, token);
       setActivePayment(payment);
+      setPreferQuoteView(false);
       await fetchJob();
     } catch (err) {
       setActionError(
@@ -132,8 +165,25 @@ export function JobPage() {
     }
   };
 
+  const handlePayWithCredits = async () => {
+    if (!jobId || !user) return;
+    setActionError(null);
+    setSyncMessage(null);
+    setIsPayingWithCredits(true);
+    try {
+      await payJobWithCredits(jobId, token);
+      await Promise.all([fetchJob(), refreshUser()]);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Não foi possível pagar com créditos.",
+      );
+    } finally {
+      setIsPayingWithCredits(false);
+    }
+  };
+
   const handleSyncPayment = async () => {
-    if (!jobId || !token) return;
+    if (!jobId || !canAuthorize) return;
     setActionError(null);
     setSyncMessage(null);
     setIsSyncing(true);
@@ -157,7 +207,7 @@ export function JobPage() {
   };
 
   const handleMockApprove = async () => {
-    if (!jobId || !token) return;
+    if (!jobId || !canAuthorize) return;
     setActionError(null);
     setSyncMessage(null);
     setIsMockApproving(true);
@@ -202,8 +252,13 @@ export function JobPage() {
           <Panel>
             <Message variant="danger">{loadError || "Pedido não encontrado."}</Message>
             <div className="actions">
+              {!user && canSignIn(config) && (
+                <Button type="button" variant="secondary" onClick={() => openAuthModal()}>
+                  Entrar na conta
+                </Button>
+              )}
               <Button type="button" variant="primary" onClick={() => navigate("/")}>
-                Iniciar novo envio
+                Fazer novo pedido
               </Button>
             </div>
           </Panel>
@@ -213,25 +268,37 @@ export function JobPage() {
   }
 
   const paymentForCheckout = activePayment ?? job.latest_payment;
-  const hasActivePendingPix = job.status === "AWAITING_PAYMENT" && paymentForCheckout !== null;
-  const shareUrl =
-    jobId && token
-      ? `${window.location.origin}/jobs/${jobId}?token=${encodeURIComponent(token)}`
-      : null;
+  const hasActivePendingPix =
+    job.status === "AWAITING_PAYMENT" && paymentForCheckout !== null && !preferQuoteView;
+  const shareUrl = jobId && token ? buildShareJobUrl(jobId, token) : null;
 
   const showDevMockStrip =
     hasActivePendingPix &&
     paymentForCheckout?.gateway === "mock" &&
-    (import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEV_MOCK_PAY === "true");
+    canSimulatePayments(config);
 
   const totalFrames = job.frames.length || job.inspection?.total_frames || 0;
 
   let mobileBar: MobileBarConfig | null = null;
   if (job.status === "AWAITING_PAYMENT" && !hasActivePendingPix) {
+    const canPayCredits = Boolean(
+      user &&
+        job.quoted_price_cents != null &&
+        user.credit_balance_centavos >= job.quoted_price_cents,
+    );
     mobileBar = {
-      caption: "Valor fechado",
+      caption: canPayCredits ? "Pagar com créditos" : "Valor fechado",
       value: formatBrlFromCents(job.quoted_price_cents),
-      action: (
+      action: canPayCredits ? (
+        <Button
+          type="button"
+          variant="primary"
+          loading={isPayingWithCredits}
+          onClick={handlePayWithCredits}
+        >
+          Pagar com créditos
+        </Button>
+      ) : (
         <Button
           type="button"
           variant="primary"
@@ -260,11 +327,11 @@ export function JobPage() {
   }
 
   const devStripNode = showDevMockStrip ? (
-    <aside aria-label="Controles de desenvolvimento" className="devstrip">
-      <span>Modo de desenvolvimento · Pix simulado ativo</span>
+    <aside aria-label="Pagamento simulado" className="devstrip">
+      <span>Este Pix é simulado. Aprove aqui para continuar, sem pagar nada.</span>
       <Button
         type="button"
-        variant="secondary"
+        variant="primary"
         loading={isMockApproving}
         onClick={handleMockApprove}
       >
@@ -283,7 +350,7 @@ export function JobPage() {
           isStartingPreview={isStartingPreview}
           actionError={actionError}
           onStartPreview={handleStartPreview}
-          onStartNewUpload={() => navigate("/")}
+          onStartNewUpload={() => navigate("/#comecar")}
         />
       )}
 
@@ -292,8 +359,10 @@ export function JobPage() {
         <PreviewApproval
           job={job}
           isCreatingPix={isCreatingPix}
+          isPayingWithCredits={isPayingWithCredits}
           actionError={actionError}
           onGeneratePix={handleGeneratePix}
+          onPayWithCredits={handlePayWithCredits}
         />
       )}
 
@@ -302,9 +371,16 @@ export function JobPage() {
           job={job}
           payment={paymentForCheckout}
           isSyncing={isSyncing}
+          isPayingWithCredits={isPayingWithCredits}
           statusMessage={syncMessage}
           actionError={actionError}
           onSyncPayment={handleSyncPayment}
+          onBackToQuote={() => {
+            setSyncMessage(null);
+            setActionError(null);
+            setPreferQuoteView(true);
+          }}
+          onPayWithCredits={handlePayWithCredits}
           devStrip={devStripNode}
         />
       )}
@@ -322,7 +398,8 @@ export function JobPage() {
         <JobStatusView
           job={job}
           shareUrl={shareUrl}
-          onStartNewUpload={() => navigate("/")}
+          accessToken={token}
+          onStartNewUpload={() => navigate("/#comecar")}
         />
       )}
     </PageShell>

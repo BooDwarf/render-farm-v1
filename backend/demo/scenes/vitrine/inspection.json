@@ -1,0 +1,18 @@
+{
+ "blender_version": "5.3.1",
+ "file_blender_version": "5.3.31",
+ "scene_name": "Scene",
+ "render_engine": "CYCLES",
+ "has_camera": true,
+ "frame_start": 1,
+ "frame_end": 1,
+ "frame_step": 1,
+ "total_frames": 1,
+ "resolution_x": 1280,
+ "resolution_y": 720,
+ "resolution_percentage": 100,
+ "samples": 160,
+ "file_format": "PNG",
+ "missing_files": [],
+ "unbaked_physics_warnings": []
+}

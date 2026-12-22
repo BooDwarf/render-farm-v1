@@ -29,3 +29,15 @@ class RateLimitExceededError(DomainError):
 
 class FileValidationError(DomainError):
     """Raised when an uploaded .blend file fails validation."""
+
+
+class InsufficientCreditsError(DomainError):
+    """Raised when a user's credit balance cannot cover a job hold."""
+
+
+class RenderCapacityError(DomainError):
+    """Raised when the GPU budget cannot cover more work, before any money is taken."""
+
+
+class AdminAdjustmentConflictError(DomainError):
+    """Raised when an admin idempotency key is reused with different parameters."""

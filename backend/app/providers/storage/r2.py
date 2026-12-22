@@ -169,7 +169,13 @@ class R2StorageProvider(StorageProvider):
                 Delete={"Objects": [{"Key": k} for k in batch], "Quiet": True},
             )
             errors = response.get("Errors", [])
-            deleted_count += len(batch) - len(errors)
+            if errors:
+                first = errors[0]
+                raise RuntimeError(
+                    f"R2 failed to delete {len(errors)} object(s); first: "
+                    f"{first.get('Key')} ({first.get('Code')})"
+                )
+            deleted_count += len(batch)
         return deleted_count
 
     async def delete_prefix(self, prefix: str) -> int:
