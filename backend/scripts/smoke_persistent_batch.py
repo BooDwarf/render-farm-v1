@@ -35,7 +35,7 @@ from typing import Any
 import httpx
 
 from app.core.config import Settings
-from worker.cycles_parser import parse_cycles_log_by_frame, parse_pure_cycles_render_time
+from worker.cycles_parser import parse_pure_cycles_render_time
 from worker.render_worker import (
     BatchFrameEvent,
     BatchRunResult,
@@ -324,10 +324,12 @@ def report(result: dict[str, Any], record: SmokeRecord) -> list[str]:
     if batch_result is None:
         failures.append("no batch result captured")
     else:
-        by_frame = parse_cycles_log_by_frame(batch_result.stdout)
         print("\nframe |   wall s |   pure s | parsed")
         for event in record.events:
-            timing = by_frame.get(event.frame_number)
+            # The same text and parser the worker uses to price this frame.
+            timing = parse_pure_cycles_render_time(
+                event.stdout_chunk, frame_number=event.frame_number
+            )
             pure_sec = timing.pure_render_sec if timing is not None else None
             parsed_ok = pure_sec is not None and pure_sec > 0
             pure_text = f"{pure_sec:8.2f}" if parsed_ok else "       -"
@@ -337,9 +339,6 @@ def report(result: dict[str, Any], record: SmokeRecord) -> list[str]:
             )
             if not parsed_ok:
                 failures.append(f"frame {event.frame_number}: pure Cycles time did not parse")
-        if not by_frame:
-            fallback = parse_pure_cycles_render_time(batch_result.stdout)
-            print(f"whole-log parse  : {fallback}")
         if batch_result.returncode != 0:
             failures.append(f"batch returncode {batch_result.returncode}")
         if batch_result.timed_out or batch_result.budget_exhausted:

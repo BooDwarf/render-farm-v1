@@ -55,6 +55,7 @@ _GPU_ERROR_MARKERS = (
 _CONFIGURE_CYCLES_SCRIPT = r'''
 import argparse
 import sys
+import time
 import bpy
 
 def parse_args():
@@ -71,8 +72,23 @@ def parse_args():
     parser.add_argument("--output-dir", default="")
     return parser.parse_args(argv)
 
+def report_render_seconds():
+    """Time each render ourselves: what Cycles prints changes between Blender versions."""
+    started = []
+
+    def before(*_):
+        started[:] = [time.perf_counter()]
+
+    def after(*_):
+        if started:
+            print("<<<RENDER_SEC %.4f>>>" % (time.perf_counter() - started.pop()), flush=True)
+
+    bpy.app.handlers.render_pre.append(before)
+    bpy.app.handlers.render_post.append(after)
+
 def configure():
     args = parse_args()
+    report_render_seconds()
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
     scene.render.image_settings.file_format = args.format
