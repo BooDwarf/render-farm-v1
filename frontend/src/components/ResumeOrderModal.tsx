@@ -203,7 +203,7 @@ export function ResumeOrderModal({ onClose }: { onClose: () => void }) {
               )}
             </section>
 
-            {!config.demo && (
+            {config.email_enabled && (
               <>
                 <hr className="divider" />
 

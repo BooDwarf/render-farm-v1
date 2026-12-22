@@ -2,7 +2,7 @@ import { ChevronDown, LogOut, Menu, User as UserIcon, Wallet, X } from "lucide-r
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
-import { useAppConfig } from "../../context/AppConfigContext";
+import { canSignIn, useAppConfig } from "../../context/AppConfigContext";
 import { useAuth } from "../../context/AuthContext";
 import { formatBrlFromCents } from "../../utils/format";
 import { AuthModal } from "../AuthModal";
@@ -170,13 +170,15 @@ export function PageShell({ children, mobileBar = null }: PageShellProps) {
                 >
                   Retomar pedido
                 </button>
-                <button
-                  type="button"
-                  className="btn btn--ghost header__mobile-keep"
-                  onClick={() => openAuthModal()}
-                >
-                  Entrar
-                </button>
+                {canSignIn(config) && (
+                  <button
+                    type="button"
+                    className="btn btn--ghost header__mobile-keep"
+                    onClick={() => openAuthModal()}
+                  >
+                    Entrar
+                  </button>
+                )}
               </>
             )}
             <Link to="/#comecar" className="btn btn--secondary header__desktop-only">
@@ -287,9 +289,11 @@ export function PageShell({ children, mobileBar = null }: PageShellProps) {
                   <Link to="/conta/creditos">Créditos</Link>
                 </>
               ) : (
-                <button type="button" onClick={() => openAuthModal()}>
-                  {config.demo ? "Entrar com conta demo" : "Entrar ou criar conta"}
-                </button>
+                canSignIn(config) && (
+                  <button type="button" onClick={() => openAuthModal()}>
+                    {config.demo ? "Entrar com conta demo" : "Entrar ou criar conta"}
+                  </button>
+                )
               )}
             </div>
 

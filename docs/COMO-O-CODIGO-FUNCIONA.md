@@ -81,6 +81,13 @@ resolvidos.
 
 **Onde:** `services/reconcile_service.py`. **Teste:** `tests/test_money_safety.py`.
 
+## No site de verdade
+
+Com `APP_ENV=production` (veja `render.yaml`), a inspeção e o render rodam no Modal (`worker/modal_app.py`), os
+arquivos ficam no R2 e o Pix passa pelo Mercado Pago. Antes de gerar uma prévia ou uma cobrança,
+`services/render_budget.py` estima quanto do orçamento de GPU do mês já foi comprometido. Se não couber, o site
+recusa antes de receber o dinheiro.
+
 ## O que muda na demonstração
 
 Com `APP_ENV=demo`, três peças de `providers/` são trocadas: o Pix vira simulador, os e-mails são desligados e o

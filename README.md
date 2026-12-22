@@ -3,8 +3,8 @@
 **English summary.** A self-serve render farm for Blender (Cycles) artists in Brazil. You upload a `.blend`, the
 system inspects it, renders a few real frames, measures how long they take and turns that into a fixed price in
 BRL. After a Pix payment or a prepaid-credits payment, an isolated worker renders the rest and you download the
-frames. Built with FastAPI, SQLAlchemy (async), PostgreSQL, React, TypeScript and a Blender add-on. The public
-demo runs the same code with a simulated payment and three sample scenes.
+frames. Built with FastAPI, SQLAlchemy (async), PostgreSQL, React, TypeScript and a Blender add-on. GPU work runs
+on Modal. A local demo mode runs the same code with a simulated payment and three pre-rendered sample scenes.
 
 ---
 
@@ -27,10 +27,16 @@ entrega dos quadros em `.zip`.
 * **Receber o dinheiro de volta sem pedir** quando o render falha.
 * **Operar o serviço** por um painel com receita, pedidos travados e rotinas de recuperação.
 
-## Rodar a demonstração
+## Colocar no ar
 
-É o mesmo código do serviço completo, com Pix simulado, sem e-mails e com cenas prontas. Não precisa de Blender,
-GPU nem PostgreSQL.
+O [`render.yaml`](render.yaml) publica o serviço real: envio de arquivos, render em GPU no Modal, Pix pelo Mercado
+Pago, banco no Neon e arquivos no Cloudflare R2. O passo a passo está em
+[docs/COLOCAR-NO-AR.md](docs/COLOCAR-NO-AR.md).
+
+## Rodar a demonstração local
+
+É o mesmo código, com Pix simulado, sem e-mails e com cenas já renderizadas. Serve para testar as telas sem contas,
+Blender, GPU ou PostgreSQL. Não renderiza arquivos seus.
 
 ```bash
 docker build -t renderfarm .
@@ -38,18 +44,6 @@ docker run --rm -p 8000:8000 --env-file demo.env renderfarm
 ```
 
 Abra `http://localhost:8000`. O arquivo [`demo.env`](demo.env) tem só valores de teste, para uso local.
-
-### Publicar de graça no Render
-
-1. Crie uma conta em [render.com](https://render.com) com o GitHub.
-2. Escolha **New > Blueprint**, selecione este repositório e clique em **Apply**. O [`render.yaml`](render.yaml)
-   já tem toda a configuração, e as chaves secretas são geradas pelo Render.
-
-No plano gratuito o site dorme depois de 15 minutos sem visitas, e a próxima visita espera cerca de um minuto.
-Os dados da demonstração somem quando o serviço reinicia.
-
-Para operar de verdade, com GPU, Mercado Pago e armazenamento em nuvem, siga
-[docs/DEPLOY-PRODUCTION.md](docs/DEPLOY-PRODUCTION.md).
 
 ## Arquitetura
 

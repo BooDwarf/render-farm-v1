@@ -36,6 +36,7 @@ from app.providers.payment.base import PaymentGateway, PixStatusResult
 from app.providers.payment.mock_pix import MockPixGateway
 from app.services.email_notification_service import EmailNotificationService
 from app.services.job_service import JobService
+from app.services.render_budget import ensure_render_capacity
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +159,10 @@ class PaymentService:
 
             existing.status = PaymentStatus.EXPIRED.value
             await self.session.flush()
+
+        await ensure_render_capacity(
+            self.session, self.settings, job, extra_seconds=float(job.max_budget_sec or 0)
+        )
 
         # Include payment attempt counter so re-generating after expiry gets a fresh idempotency key
         attempt = (await self.payments.count_for_job(job.id)) + 1

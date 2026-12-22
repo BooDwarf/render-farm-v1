@@ -1,11 +1,9 @@
-# Render Blueprint for the public demo: https://render.com/docs/blueprint-spec
-# In the Render dashboard: New > Blueprint > choose this repository > Apply.
-#
-# The free plan has no permanent disk. A restart starts a clean demo, which is fine here:
-# accounts are throwaway and orders expire after a few hours anyway.
+# Render Blueprint for the live site: https://render.com/docs/blueprint-spec
+# In the Render dashboard: New > Blueprint > choose this repository. Render asks for every value
+# marked "sync: false". docs/COLOCAR-NO-AR.md says where each one comes from.
 services:
   - type: web
-    name: renderfarm-demo
+    name: renderfarm
     runtime: docker
     plan: free
     region: virginia
@@ -14,7 +12,7 @@ services:
     envVars:
       # The public address comes from RENDER_EXTERNAL_URL, which Render sets by itself.
       - key: APP_ENV
-        value: demo
+        value: production
       - key: APP_DEBUG
         value: "false"
       - key: SECRET_KEY
@@ -23,30 +21,63 @@ services:
         generateValue: true
       - key: PORT
         value: "8000"
-      - key: DEMO_INTERNAL_BASE_URL
-        value: http://127.0.0.1:8000
+
+      # Database (Neon) and files (Cloudflare R2). The free plan's own disk is erased on restart.
       - key: DATABASE_URL
-        value: sqlite+aiosqlite:////data/demo.sqlite3
+        sync: false
       - key: STORAGE_PROVIDER
-        value: local
-      - key: LOCAL_STORAGE_DIR
-        value: /data/storage
+        value: r2
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BUCKET_NAME
+        sync: false
+
+      # Rendering (Modal). Uploaded files are only ever opened there, never on this server.
       - key: RENDER_PROVIDER
-        value: replay
+        value: modal
+      - key: INSPECTION_PROVIDER
+        value: modal
+      - key: MODAL_TOKEN_ID
+        sync: false
+      - key: MODAL_TOKEN_SECRET
+        sync: false
+      - key: MODAL_GPU_TYPE
+        value: L4
+      - key: INSPECT_TIMEOUT_SECONDS
+        value: "90"
+
+      # Payment (Mercado Pago). Start with the test credentials.
       - key: PAYMENT_GATEWAY
-        value: mock
+        value: mercadopago
+      - key: MERCADOPAGO_ACCESS_TOKEN
+        sync: false
+      - key: MERCADOPAGO_WEBHOOK_SECRET
+        sync: false
+
+      # No e-mail provider yet: orders are reached by their link, and accounts are hidden.
       - key: EMAIL_PROVIDER
         value: none
+
+      # Caps on what a stranger can cost before paying, sized for Modal's US$30 monthly credit.
+      - key: RENDER_MONTHLY_BUDGET_USD
+        value: "28"
+      - key: PREVIEW_RATE_LIMIT_MAX
+        value: "3"
+      - key: DAILY_GLOBAL_PREVIEW_LIMIT
+        value: "20"
+      - key: JOB_CREATE_RATE_LIMIT_MAX
+        value: "5"
+      - key: MAX_UPLOAD_SIZE_BYTES
+        value: "262144000"
+      - key: MAX_FRAMES
+        value: "300"
+
       - key: MAINTENANCE_INTERVAL_SECONDS
         value: "60"
-      - key: JOB_EXPIRATION_HOURS
-        value: "3"
       # Render sits behind Cloudflare, which puts the visitor's address in this header.
       - key: CLIENT_IP_HEADER
         value: cf-connecting-ip
-      - key: JOB_CREATE_RATE_LIMIT_MAX
-        value: "30"
-      - key: PREVIEW_RATE_LIMIT_MAX
-        value: "30"
-      - key: DAILY_GLOBAL_PREVIEW_LIMIT
-        value: "500"

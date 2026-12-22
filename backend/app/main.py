@@ -30,6 +30,7 @@ from app.core.exceptions import (
     InvalidStateTransitionError,
     JobNotFoundError,
     RateLimitExceededError,
+    RenderCapacityError,
     UnauthorizedJobAccessError,
 )
 from app.core.logging import configure_logging
@@ -106,6 +107,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.exception_handler(RateLimitExceededError)
     async def handle_rate_limit(_request: Request, exc: RateLimitExceededError) -> JSONResponse:
         return JSONResponse(status_code=429, content={"detail": str(exc)})
+
+    @app.exception_handler(RenderCapacityError)
+    async def handle_render_capacity(_request: Request, exc: RenderCapacityError) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": str(exc)})
 
     @app.exception_handler(InvalidStateTransitionError)
     async def handle_invalid_transition(

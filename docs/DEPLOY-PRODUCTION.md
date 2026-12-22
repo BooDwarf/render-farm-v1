@@ -122,7 +122,7 @@ O widget aparece em: envio de arquivo (`UploadZone`), login (`AuthModal`), conta
 A partir de `backend/`:
 
 ```bash
-modal deploy worker/modal_app.py
+modal deploy -m worker.modal_app
 ```
 
 Confira que `MODAL_APP_NAME`, `MODAL_FUNCTION_NAME` e `MODAL_INSPECT_FUNCTION_NAME` batem com o app publicado. `L4` é a opção de menor custo; `L40S` é mais rápida e usa `MODAL_GPU_HOURLY_USD_L40S` no preço. Após o deploy, renderize um `.blend` real e confirme callbacks por quadro e download final.
@@ -205,7 +205,7 @@ curl -fsS -X POST -H "X-Internal-Token: $INTERNAL_CLEANUP_TOKEN" \
 
 1. Provisione Neon, R2, Turnstile, Modal, Mercado Pago e Resend.
 2. Configure os segredos da API e as variáveis de build do frontend.
-3. Publique o worker: `modal deploy worker/modal_app.py` (a partir de `backend/`).
+3. Publique o worker: `modal deploy -m worker.modal_app` (a partir de `backend/`).
 4. Construa a imagem: `docker build -t renderfarm-api backend/`.
 5. Rode `python -m scripts.preflight_check --live` com os segredos finais.
 6. Rode `alembic upgrade head` em um único job.

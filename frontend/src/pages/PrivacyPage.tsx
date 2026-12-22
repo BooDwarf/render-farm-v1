@@ -17,7 +17,10 @@ export function PrivacyPage() {
         ) : (
           <>
             <li>
-              <strong>Seu e-mail</strong>, para enviar o link do pedido e os avisos.
+              <strong>Seu e-mail</strong>,{" "}
+              {config.email_enabled
+                ? "para enviar o link do pedido e os avisos."
+                : "que vai na cobrança do Pix."}
             </li>
             <li>
               <strong>O .blend e os quadros</strong>, por até {formatHoursPt(config.retention_hours)}.

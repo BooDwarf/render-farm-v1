@@ -55,6 +55,7 @@ from app.providers.payment.base import PaymentGateway
 from app.providers.payment.mock_pix import MockPixGateway
 from app.services.email_notification_service import EmailNotificationService, format_brl_from_cents
 from app.services.job_service import JobService
+from app.services.render_budget import ensure_render_capacity
 
 logger = logging.getLogger(__name__)
 
@@ -467,6 +468,10 @@ class CreditService:
             )
         if not job.quoted_price_cents or int(job.quoted_price_cents) <= 0:
             raise DomainError("O orçamento deste job ainda não foi calculado.")
+
+        await ensure_render_capacity(
+            self.session, self.settings, job, extra_seconds=float(job.max_budget_sec or 0)
+        )
 
         price_cents = int(job.quoted_price_cents)
         now = datetime.now(UTC)

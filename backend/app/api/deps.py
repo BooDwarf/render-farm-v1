@@ -136,6 +136,11 @@ def require_email_enabled(settings: SettingsDep) -> None:
             status_code=403,
             detail="A demonstração não envia e-mails. Use o botão de conta demo.",
         )
+    if not settings.email_enabled:
+        raise HTTPException(
+            status_code=403,
+            detail="Este site ainda não envia e-mails, então contas estão desativadas.",
+        )
 
 
 async def get_optional_current_user(

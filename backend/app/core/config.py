@@ -150,6 +150,10 @@ class Settings(BaseSettings):
     daily_global_preview_limit: int = 100
     job_expiration_hours: int = 24
 
+    # Monthly GPU budget in US dollars. New previews and charges stop before it is used up.
+    # 0 turns the check off. Keep it at or below the limit set at the GPU provider.
+    render_monthly_budget_usd: float = 0.0
+
     # Upload limits (1 GB max, .blend only)
     max_upload_size_bytes: int = 1_073_741_824
 
@@ -227,6 +231,11 @@ class Settings(BaseSettings):
     @property
     def is_demo(self) -> bool:
         return self.app_env == "demo"
+
+    @property
+    def email_enabled(self) -> bool:
+        """Login codes, accounts and order recovery all depend on being able to send e-mail."""
+        return not self.is_demo and self.email_provider != "none"
 
     @property
     def uploads_enabled(self) -> bool:

@@ -62,6 +62,7 @@ from app.services.pricing_service import (
     select_sample_frames,
 )
 from app.services.rate_limit_service import PreviewRateLimitService
+from app.services.render_budget import PREVIEW_SECONDS_ESTIMATE, ensure_render_capacity
 from app.services.state_machine import transition_job, validate_transition
 
 logger = logging.getLogger(__name__)
@@ -403,6 +404,10 @@ class JobService:
         await self.rate_limiter.check_allowed(
             customer_email=job.customer_email,
             client_ip_hash=ip_hash,
+        )
+
+        await ensure_render_capacity(
+            self.session, self.settings, job, extra_seconds=PREVIEW_SECONDS_ESTIMATE
         )
 
         inspection = job.inspection_json

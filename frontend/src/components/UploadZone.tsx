@@ -310,7 +310,11 @@ export function UploadZone({ onJobReady }: UploadZoneProps) {
           disabled={isBusy}
           label="Seu e-mail"
           placeholder="voce@estudio.com.br"
-          helper="Usamos seu e-mail para enviar o link de acompanhamento e avisar quando os quadros ficarem prontos."
+          helper={
+            config.email_enabled
+              ? "Usamos seu e-mail para enviar o link de acompanhamento e avisar quando os quadros ficarem prontos."
+              : "Vai na cobrança do Pix. Este site não envia e-mails, então guarde o link do seu pedido."
+          }
           value={customerEmail}
           onChange={(e) => {
             setCustomerEmail(e.target.value);

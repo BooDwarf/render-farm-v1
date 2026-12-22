@@ -11,6 +11,7 @@ router = APIRouter(prefix="/api/v1", tags=["config"])
 class PublicConfigResponse(BaseModel):
     demo: bool
     uploads_enabled: bool
+    email_enabled: bool
     max_upload_size_bytes: int
     max_frames: int
     retention_hours: int
@@ -26,6 +27,7 @@ async def get_public_config(settings: SettingsDep) -> PublicConfigResponse:
     return PublicConfigResponse(
         demo=settings.is_demo,
         uploads_enabled=settings.uploads_enabled,
+        email_enabled=settings.email_enabled,
         max_upload_size_bytes=settings.max_upload_size_bytes,
         max_frames=settings.max_frames,
         retention_hours=settings.job_expiration_hours,

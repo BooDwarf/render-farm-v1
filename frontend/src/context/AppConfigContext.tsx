@@ -6,6 +6,7 @@ import type { AppConfig } from "../api/types";
 const DEFAULT_CONFIG: AppConfig = {
   demo: false,
   uploads_enabled: true,
+  email_enabled: true,
   max_upload_size_bytes: 1_073_741_824,
   max_frames: 1000,
   retention_hours: 24,
@@ -50,6 +51,11 @@ export function AppConfigProvider({ children }: { children: ReactNode }) {
   }, []);
 
   return <AppConfigContext.Provider value={state}>{children}</AppConfigContext.Provider>;
+}
+
+/** Accounts need e-mail to deliver login codes; the demo has throwaway accounts instead. */
+export function canSignIn(config: AppConfig): boolean {
+  return config.demo || config.email_enabled;
 }
 
 export function useAppConfig(): AppConfigState {

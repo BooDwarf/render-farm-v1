@@ -352,6 +352,7 @@ export interface AdminCreditAdjustment {
 export interface AppConfig {
   demo: boolean;
   uploads_enabled: boolean;
+  email_enabled: boolean;
   max_upload_size_bytes: number;
   max_frames: number;
   retention_hours: number;

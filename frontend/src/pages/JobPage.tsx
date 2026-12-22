@@ -23,7 +23,7 @@ import { Button, LinkButton } from "../components/ui/Button";
 import { Message } from "../components/ui/Message";
 import { type MobileBarConfig, PageShell } from "../components/ui/PageShell";
 import { Panel } from "../components/ui/Panel";
-import { useAppConfig } from "../context/AppConfigContext";
+import { canSignIn, useAppConfig } from "../context/AppConfigContext";
 import { useAuth } from "../context/AuthContext";
 import { formatBrlFromCents } from "../utils/format";
 import { canSimulatePayments } from "../utils/mockPayments";
@@ -252,7 +252,7 @@ export function JobPage() {
           <Panel>
             <Message variant="danger">{loadError || "Pedido não encontrado."}</Message>
             <div className="actions">
-              {!user && (
+              {!user && canSignIn(config) && (
                 <Button type="button" variant="secondary" onClick={() => openAuthModal()}>
                   Entrar na conta
                 </Button>

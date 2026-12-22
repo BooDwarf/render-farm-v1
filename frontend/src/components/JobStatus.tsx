@@ -334,7 +334,7 @@ export function JobStatusView({
             </div>
           </Panel>
 
-          {isDone && !config.demo && (!user || ctaStep === "done") && (
+          {isDone && config.email_enabled && (!user || ctaStep === "done") && (
             <section
               className="sidecard post-render-cta"
               aria-label="Salvar histórico da conta"

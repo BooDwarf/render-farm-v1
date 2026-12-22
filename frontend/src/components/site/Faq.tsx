@@ -2,7 +2,7 @@ import { ChevronDown } from "lucide-react";
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import type { AppConfig } from "../../api/types";
-import { useAppConfig } from "../../context/AppConfigContext";
+import { canSignIn, useAppConfig } from "../../context/AppConfigContext";
 import { formatBytes, formatHoursPt } from "../../utils/format";
 
 interface FaqEntry {
@@ -64,8 +64,9 @@ function serviceEntries(config: AppConfig): FaqEntry[] {
     },
     {
       question: "Preciso criar uma conta?",
-      answer:
-        "Não. Cada pedido tem um link próprio. A conta serve para guardar o histórico e pagar com créditos.",
+      answer: canSignIn(config)
+        ? "Não. Cada pedido tem um link próprio. A conta serve para guardar o histórico e pagar com créditos."
+        : "Não. Cada pedido tem um link próprio. Guarde o seu, porque o site não envia e-mails.",
     },
   ];
 }
