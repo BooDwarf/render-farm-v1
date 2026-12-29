@@ -117,6 +117,9 @@ def test_c6_runtime_security_validation_blocks_insecure_production_defaults(
         "MERCADOPAGO_ACCESS_TOKEN",
         "MERCADOPAGO_WEBHOOK_SECRET",
         "RATE_LIMIT_ENABLED",
+        "EMAIL_PROVIDER",
+        "RESEND_API_KEY",
+        "SMTP_HOST",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -128,6 +131,7 @@ def test_c6_runtime_security_validation_blocks_insecure_production_defaults(
     assert "STORAGE_PROVIDER=local" in msg
     assert "RENDER_PROVIDER=local" in msg
     assert "PAYMENT_GATEWAY=mock" in msg
+    assert "EMAIL_PROVIDER=dev" in msg
     assert "APP_BASE_URL" in msg
 
     secure = Settings(
@@ -141,6 +145,8 @@ def test_c6_runtime_security_validation_blocks_insecure_production_defaults(
         payment_gateway="mercadopago",
         mercadopago_access_token="APP_USR-live",
         mercadopago_webhook_secret="wh-live-secret",
+        email_provider="resend",
+        resend_api_key="re_live_1234567890",
     )
     secure.validate_runtime_security()
 

@@ -74,7 +74,7 @@ def test_modal_app_execute_delegates_to_render_worker_and_blocks_secrets(
 ) -> None:
     captured: list[dict[str, Any]] = []
 
-    def fake_execute(payload: dict[str, Any]) -> dict[str, Any]:
+    def fake_execute(payload: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
         captured.append(payload)
         return {"outcome": "COMPLETED", "rendered_frames": 1}
 
@@ -271,3 +271,11 @@ async def test_job_service_start_preview_works_identically_with_modal_provider(
     assert spawned[0]["mode"] == "preview"
     assert [f["frame_number"] for f in spawned[0]["frames"]] == [1, 6, 10]
     assert spawned[0]["blender_executable"] == "/usr/local/bin/blender"
+
+
+def test_modal_app_declares_both_remote_functions() -> None:
+    """Modal rejects functions declared inside another function, which once broke every deploy."""
+    pytest.importorskip("modal")
+    assert modal_app.app is not None
+    assert modal_app.run_cycles_render is not None
+    assert modal_app.run_cycles_inspect is not None

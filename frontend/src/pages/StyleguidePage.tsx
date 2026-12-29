@@ -67,7 +67,7 @@ export function StyleguidePage() {
               <h2 className="h2">Tipografia</h2>
               <p className="h1">Título principal (32/38 · 600)</p>
               <p className="h2">Subseção (20/26 · 600)</p>
-              <p className="price">R$ 14,90</p>
+              <p className="price">R$ 4,90</p>
               <p style={{ margin: 0, color: "var(--text-2)", maxWidth: "65ch" }}>
                 Texto de corpo padrão (16/24 · 400) em Geist com números tabulares como 120 quadros
                 e 4,9 s por quadro.

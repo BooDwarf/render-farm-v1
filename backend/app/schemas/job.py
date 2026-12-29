@@ -2,8 +2,9 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 
+from app.schemas.auth import normalize_and_validate_email
 from app.schemas.payment import PixPaymentResponse
 
 
@@ -11,15 +12,15 @@ class CreateJobRequest(BaseModel):
     customer_email: str = Field(..., min_length=5, max_length=320)
     original_filename: str = Field(..., min_length=1, max_length=255)
     file_size_bytes: int = Field(..., gt=0)
-    cf_turnstile_token: str | None = None
+    cf_turnstile_token: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("cf_turnstile_token", "turnstile_token"),
+    )
 
     @field_validator("customer_email")
     @classmethod
     def validate_email_format(cls, value: str) -> str:
-        email = value.strip().lower()
-        if "@" not in email or "." not in email.split("@")[-1]:
-            raise ValueError("Informe um endereço de e-mail válido.")
-        return email
+        return normalize_and_validate_email(value)
 
 
 class PresignedUploadSchema(BaseModel):
@@ -68,6 +69,7 @@ class JobFrameResponse(BaseModel):
     is_sample: bool
     pure_render_sec: float | None = None
     watermarked_url: str | None = None
+    image_url: str | None = None
 
 
 class JobDetailResponse(BaseModel):
@@ -85,10 +87,12 @@ class JobDetailResponse(BaseModel):
     quoted_price_cents: int | None = None
     max_budget_sec: float | None = None
     provider_name: str | None = None
+    payment_method: str | None = None
     output_download_url: str | None = None
     error_message: str | None = None
     expires_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
+    is_sample: bool = False
     frames: list[JobFrameResponse] = Field(default_factory=list)
     latest_payment: PixPaymentResponse | None = None

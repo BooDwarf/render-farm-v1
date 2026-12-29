@@ -1,0 +1,23 @@
+schema_version = "1.0.0"
+
+id = "render_farm_addon"
+version = "1.0.0"
+name = "RenderFarm Submit"
+tagline = "Pre-flight check and submit Cycles scenes to RenderFarm"
+maintainer = "RenderFarm <no-reply@renderfarm.local>"
+type = "add-on"
+
+license = ["SPDX:GPL-3.0-or-later"]
+blender_version_min = "4.2.0"
+
+# Why these permissions are requested (shown to the user on install):
+[permissions]
+network = "Send the .blend file to the configured RenderFarm API"
+files = "Write a temporary copy of the current .blend before uploading"
+
+[build]
+paths_exclude_pattern = [
+  "__pycache__/",
+  "*.pyc",
+  "/tests/",
+]

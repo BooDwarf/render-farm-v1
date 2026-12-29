@@ -1,8 +1,10 @@
-import { Check, Copy, Loader2 } from "lucide-react";
+import { ArrowLeft, Check, Copy, Loader2 } from "lucide-react";
 import type { ReactNode } from "react";
 import { useState } from "react";
 import type { JobDetail, PixPayment } from "../api/types";
-import { formatBrlFromCents } from "../utils/format";
+import { useAuth } from "../context/AuthContext";
+import { useAppConfig } from "../context/AppConfigContext";
+import { formatBrlFromCents, formatHoursPt } from "../utils/format";
 import { Button } from "./ui/Button";
 import { Message } from "./ui/Message";
 import { Panel } from "./ui/Panel";
@@ -12,9 +14,12 @@ interface PixCheckoutProps {
   job: JobDetail;
   payment: PixPayment;
   isSyncing: boolean;
+  isPayingWithCredits?: boolean;
   statusMessage: string | null;
   actionError: string | null;
   onSyncPayment: () => void;
+  onBackToQuote?: () => void;
+  onPayWithCredits?: () => void;
   devStrip?: ReactNode;
 }
 
@@ -22,11 +27,16 @@ export function PixCheckout({
   job,
   payment,
   isSyncing,
+  isPayingWithCredits = false,
   statusMessage,
   actionError,
   onSyncPayment,
+  onBackToQuote,
+  onPayWithCredits,
   devStrip = null,
 }: PixCheckoutProps) {
+  const { user } = useAuth();
+  const { config } = useAppConfig();
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
@@ -48,6 +58,12 @@ export function PixCheckout({
 
   const totalFrames = job.inspection?.total_frames ?? job.frames.length;
   const amountCents = payment.amount_cents || job.quoted_price_cents;
+  const canSwitchToCredits = Boolean(
+    user &&
+      onPayWithCredits &&
+      amountCents != null &&
+      user.credit_balance_centavos >= amountCents,
+  );
 
   return (
     <>
@@ -63,6 +79,8 @@ export function PixCheckout({
 
       <div className="layout layout--pix">
         <main className="layout__main">
+          {devStrip}
+
           <Panel>
             <div className="pix">
               <div className="pix__qr">
@@ -111,7 +129,7 @@ export function PixCheckout({
                 <span>Aguardando confirmação do pagamento</span>
               </div>
 
-              <div>
+              <div className="flex flex-wrap items-center gap-4">
                 <Button
                   type="button"
                   variant="ghost"
@@ -121,14 +139,24 @@ export function PixCheckout({
                 >
                   Já paguei, verificar
                 </Button>
+
+                {onBackToQuote && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    style={{ paddingLeft: 0, color: "var(--text-2)" }}
+                    onClick={onBackToQuote}
+                  >
+                    <ArrowLeft size={15} strokeWidth={1.6} />
+                    Voltar para prévias e orçamento
+                  </Button>
+                )}
               </div>
 
               {statusMessage && <Message variant="info">{statusMessage}</Message>}
               {actionError && <Message variant="danger">{actionError}</Message>}
             </div>
           </Panel>
-
-          {devStrip}
         </main>
 
         <aside className="aside">
@@ -140,13 +168,30 @@ export function PixCheckout({
               {totalFrames === 1 ? "1 quadro" : `${totalFrames} quadros`} em Cycles.
             </p>
 
+            {canSwitchToCredits && amountCents != null && user && onPayWithCredits && (
+              <>
+                <Button
+                  type="button"
+                  variant="primary"
+                  loading={isPayingWithCredits}
+                  onClick={onPayWithCredits}
+                >
+                  Pagar com créditos ({formatBrlFromCents(amountCents)})
+                </Button>
+                <p className="caption">
+                  Prefere usar seu saldo de {formatBrlFromCents(user.credit_balance_centavos)}? O
+                  Pix acima expira automaticamente se não for pago.
+                </p>
+              </>
+            )}
+
             <ul className="quote__steps">
               <li>
                 <strong>O que acontece depois</strong>
                 A confirmação do Pix é automática e inicia a renderização em seguida.
               </li>
               <li>
-                <strong>Entrega por 24 horas</strong>
+                <strong>Entrega por {formatHoursPt(config.retention_hours)}</strong>
                 Você acompanha quadro a quadro e baixa tudo pronto em .zip.
               </li>
             </ul>

@@ -222,8 +222,8 @@ export function DevPreviewPage() {
       latest_payment: SAMPLE_PAYMENT,
     });
     const devStrip = (
-      <aside aria-label="Controles de desenvolvimento" className="devstrip">
-        <span>Modo de desenvolvimento · Pix simulado ativo</span>
+      <aside aria-label="Pagamento simulado" className="devstrip">
+        <span>Este Pix é simulado. Aprove aqui para continuar, sem pagar nada.</span>
         <Button
           type="button"
           variant="secondary"
@@ -282,7 +282,7 @@ export function DevPreviewPage() {
       <PageShell mobileBar={mobileBar}>
         <JobStatusView
           job={job}
-          shareUrl={`${window.location.origin}/jobs/${job.id}?token=exemplo`}
+          shareUrl={`${window.location.origin}/jobs/${job.id}#token=exemplo`}
           onStartNewUpload={() => navigate("/")}
         />
       </PageShell>
@@ -312,7 +312,7 @@ export function DevPreviewPage() {
     <PageShell>
       <JobStatusView
         job={job}
-        shareUrl={`${window.location.origin}/jobs/${job.id}?token=exemplo`}
+        shareUrl={`${window.location.origin}/jobs/${job.id}#token=exemplo`}
         onStartNewUpload={() => navigate("/")}
       />
     </PageShell>

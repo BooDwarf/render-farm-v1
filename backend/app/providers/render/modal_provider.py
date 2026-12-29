@@ -179,13 +179,19 @@ class ModalRenderProvider(RenderProvider):
                 return ProviderJobStatus(provider_job_id=provider_job_id, state="RUNNING")
             except Exception as exc:
                 name = type(exc).__name__
+                if name in {"FunctionTimeoutError", "RemoteError"}:
+                    return ProviderJobStatus(
+                        provider_job_id=provider_job_id, state="FAILED", detail=str(exc)
+                    )
                 if "Timeout" in name:
                     return ProviderJobStatus(provider_job_id=provider_job_id, state="RUNNING")
                 if "Cancel" in name:
                     return ProviderJobStatus(provider_job_id=provider_job_id, state="CANCELLED")
+                # Anything else (network, lookup) says nothing about the job itself.
+                # Failing it here would refund a render that may still be delivered.
                 return ProviderJobStatus(
                     provider_job_id=provider_job_id,
-                    state="FAILED",
+                    state="UNKNOWN",
                     detail=str(exc),
                 )
 

@@ -1,7 +1,7 @@
 """Modal.com serverless GPU & CPU container definition for Blender Cycles.
 
 Deploy with (from backend/):
-    modal deploy worker/modal_app.py
+    modal deploy -m worker.modal_app
 
 SECURITY INVARIANT:
 This module NEVER imports `app.*`, SQLAlchemy, or boto3, and NEVER receives
@@ -17,6 +17,7 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,8 @@ MODAL_BLENDER_SHA256 = os.environ.get("MODAL_BLENDER_SHA256", "").strip()
 MODAL_GPU_TYPE = os.environ.get("MODAL_GPU_TYPE", "L4").upper()
 MODAL_FUNCTION_TIMEOUT_SEC = int(os.environ.get("MODAL_FUNCTION_TIMEOUT_SECONDS", "3600"))
 MODAL_BLENDER_BIN = "/usr/local/bin/blender"
+# A ceiling on parallel GPUs, so a burst of orders cannot spend the month's budget at once.
+MODAL_MAX_GPU_CONTAINERS = int(os.environ.get("MODAL_MAX_GPU_CONTAINERS", "2"))
 
 INSPECT_START_MARKER = "<<<INSPECT_JSON>>>"
 INSPECT_END_MARKER = "<<<END_INSPECT_JSON>>>"
@@ -111,6 +114,7 @@ def execute_modal_render(
     payload: dict[str, Any],
     *,
     blender_bin: str = MODAL_BLENDER_BIN,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Sanitize container binary path and execute isolated render_worker."""
     validate_isolated_payload(payload)
@@ -119,7 +123,7 @@ def execute_modal_render(
     container_payload.setdefault("cycles_device", "OPTIX")
     # Default strict_gpu=True on paid cloud GPU nodes (fail fast on VRAM OOM instead of CPU)
     container_payload.setdefault("strict_gpu", True)
-    return execute_worker_payload(container_payload)
+    return execute_worker_payload(container_payload, cancel_event=cancel_event)
 
 
 def execute_isolated_inspect(
@@ -185,22 +189,13 @@ def execute_isolated_inspect(
             client.close()
 
 
-def _build_modal_app() -> tuple[Any, Any, Any]:
-    """Instantiate Modal App + GPU render function + isolated CPU inspect function."""
-    try:
-        import modal  # type: ignore[import-not-found]
-    except ImportError:
-        return None, None, None
-
-    gpu_type = validate_modal_gpu(MODAL_GPU_TYPE)
+def _build_image(modal: Any) -> Any:
     install_cmds = build_blender_install_commands(
         MODAL_BLENDER_VERSION,
         sha256=MODAL_BLENDER_SHA256,
         blender_bin=MODAL_BLENDER_BIN,
     )
-    worker_dir = Path(__file__).resolve().parent
-
-    image = (
+    return (
         modal.Image.from_registry(
             "nvidia/cuda:12.4.1-runtime-ubuntu22.04",
             add_python="3.11",
@@ -225,33 +220,41 @@ def _build_modal_app() -> tuple[Any, Any, Any]:
             "httpx>=0.27.2,<1.0.0",
             "pillow>=10.4.0,<12.0.0",
         )
-        .add_local_dir(str(worker_dir), remote_path="/root/worker")
+        .add_local_python_source("worker")
     )
 
-    modal_app = modal.App(MODAL_APP_NAME)
+
+try:
+    import modal  # type: ignore[import-not-found]
+except ImportError:
+    modal = None
+
+# Modal only accepts functions declared at module level, so they cannot be built inside a helper.
+if modal is None:
+    app = run_cycles_render = run_cycles_inspect = None
+else:
+    app = modal.App(MODAL_APP_NAME)
+    _image = _build_image(modal)
 
     # retries=0 enforces overdraft=0 so Modal never silently re-runs past max_budget_sec
-    @modal_app.function(
-        image=image,
-        gpu=gpu_type,
+    @app.function(
+        image=_image,
+        gpu=validate_modal_gpu(MODAL_GPU_TYPE),
         timeout=MODAL_FUNCTION_TIMEOUT_SEC,
         retries=0,
+        max_containers=MODAL_MAX_GPU_CONTAINERS,
     )
     def run_cycles_render(payload: dict[str, Any]) -> dict[str, Any]:
         return execute_modal_render(payload, blender_bin=MODAL_BLENDER_BIN)
 
     # Cheap isolated CPU container for .blend inspection (protects API from decompression bombs)
-    @modal_app.function(
-        image=image,
+    @app.function(
+        image=_image,
         cpu=2.0,
         memory=2048,
-        timeout=120,
+        timeout=150,
         retries=0,
+        max_containers=2,
     )
     def run_cycles_inspect(payload: dict[str, Any]) -> dict[str, Any]:
         return execute_isolated_inspect(payload, blender_bin=MODAL_BLENDER_BIN)
-
-    return modal_app, run_cycles_render, run_cycles_inspect
-
-
-app, run_cycles_render, run_cycles_inspect = _build_modal_app()

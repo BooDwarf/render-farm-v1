@@ -6,6 +6,7 @@ or locally whenever TEST_DATABASE_URL is exported.
 
 import os
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import text, update
@@ -13,8 +14,18 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.security import generate_access_token, hash_token
-from app.db.models import FrameStatus, JobFrame, JobStatus, RenderJob, WebhookEvent
-from app.db.repositories import JobRepository
+from app.db.models import (
+    CreditLedgerEntry,
+    CreditLedgerEntryType,
+    FrameStatus,
+    JobFrame,
+    JobStatus,
+    RecoveryToken,
+    RenderJob,
+    User,
+    WebhookEvent,
+)
+from app.db.repositories import JobRepository, RecoveryTokenRepository
 from app.services.state_machine import transition_job
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "")
@@ -35,7 +46,7 @@ async def test_postgresql_real_jsonb_locks_and_idempotency_constraints() -> None
         async with session_factory() as session:
             # Verify Alembic migrations applied cleanly
             version_row = await session.execute(text("SELECT version_num FROM alembic_version"))
-            assert version_row.scalar_one() == "0001_initial_schema"
+            assert version_row.scalar_one() == "0005_payment_settlement"
 
             job = RenderJob(
                 id=job_id,
@@ -97,6 +108,82 @@ async def test_postgresql_real_jsonb_locks_and_idempotency_constraints() -> None
             with pytest.raises(IntegrityError):
                 await session.commit()
             await session.rollback()
+
+            # Atomic single-use consumption of recovery_tokens on real PostgreSQL
+            raw_code = generate_access_token()
+            now = datetime.now(UTC)
+            rec_repo = RecoveryTokenRepository(session)
+            await rec_repo.create(
+                RecoveryToken(
+                    token_hash=hash_token(raw_code),
+                    email="pg@estudio.com.br",
+                    job_id=job_id,
+                    expires_at=now + timedelta(minutes=15),
+                )
+            )
+            await session.commit()
+
+            first_consume = await rec_repo.consume_atomic(
+                token_hash=hash_token(raw_code),
+                now=now,
+            )
+            second_consume = await rec_repo.consume_atomic(
+                token_hash=hash_token(raw_code),
+                now=now,
+            )
+            assert first_consume is not None
+            assert second_consume is None
+            await session.commit()
+
+            # Verify CHECK (credit_balance_centavos >= 0) constraint on users table
+            bad_user = User(
+                email=f"neg-{uuid.uuid4().hex}@estudio.com.br",
+                credit_balance_centavos=-100,
+            )
+            session.add(bad_user)
+            with pytest.raises(IntegrityError):
+                await session.commit()
+            await session.rollback()
+
+            # Verify partial unique index uq_credit_ledger_job_hold on PostgreSQL 16
+            good_user = User(
+                email=f"pg-ledger-{uuid.uuid4().hex}@estudio.com.br",
+                credit_balance_centavos=1000,
+            )
+            session.add(good_user)
+            await session.commit()
+            good_user_id = good_user.id
+
+            session.add(
+                CreditLedgerEntry(
+                    user_id=good_user_id,
+                    entry_type=CreditLedgerEntryType.JOB_HOLD.value,
+                    amount_centavos=-490,
+                    balance_after_centavos=510,
+                    job_id=job_id,
+                    idempotency_key=f"pg-hold-1-{job_id}",
+                )
+            )
+            await session.commit()
+            session.add(
+                CreditLedgerEntry(
+                    user_id=good_user_id,
+                    entry_type=CreditLedgerEntryType.JOB_HOLD.value,
+                    amount_centavos=-490,
+                    balance_after_centavos=20,
+                    job_id=job_id,
+                    idempotency_key=f"pg-hold-2-{job_id}",
+                )
+            )
+            with pytest.raises(IntegrityError):
+                await session.commit()
+            await session.rollback()
+
+            await session.execute(
+                text("DELETE FROM users WHERE id = :uid"),
+                {"uid": good_user_id},
+            )
+            await session.commit()
     finally:
         # Clean up test rows
         async with session_factory() as cleanup:

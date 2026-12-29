@@ -20,6 +20,9 @@ _SUMMARY_TIME_RE = re.compile(
     r"(?:\s*\(Saving:\s*(?P<saving>\d+:\d+(?::\d+)?(?:\.\d+)?)\))?"
 )
 
+# Printed by the worker's own Blender script around each render
+_MEASURED_RE = re.compile(r"^<<<RENDER_SEC (\d+(?:\.\d+)?)>>>", re.MULTILINE)
+
 # Pre-render phases whose elapsed time should be excluded from pure render time
 _PRERENDER_KEYWORDS = (
     "initializing",
@@ -129,7 +132,18 @@ def parse_pure_cycles_render_time(
                 summary_saving_sec = parse_blender_timestamp(sum_match.group("saving"))
 
     if matched_lines == 0:
-        return None
+        # Newer Blender versions print no progress lines, so use the worker's own measurement.
+        measured = _MEASURED_RE.findall(stdout)
+        if not measured:
+            return None
+        seconds = max(0.01, round(float(measured[-1]), 4))
+        return CyclesTimingResult(
+            pure_render_sec=seconds,
+            total_frame_sec=seconds,
+            startup_bvh_sec=0.0,
+            saving_sec=0.0,
+            matched_lines=1,
+        )
 
     # Determine end of pure rendering (excluding file saving)
     if finished_sec is not None:

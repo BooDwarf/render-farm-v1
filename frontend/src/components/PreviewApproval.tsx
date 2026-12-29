@@ -1,7 +1,16 @@
 import { X } from "lucide-react";
 import { useState } from "react";
+import { Link } from "react-router-dom";
 import type { JobDetail, JobFrameItem } from "../api/types";
-import { formatBrlFromCents, formatDurationSec, formatSecondsPt } from "../utils/format";
+import { useAppConfig } from "../context/AppConfigContext";
+import { useAuth } from "../context/AuthContext";
+import {
+  formatBlenderVersion,
+  formatBrlFromCents,
+  formatDurationSec,
+  formatHoursPt,
+  formatSecondsPt,
+} from "../utils/format";
 import { Button } from "./ui/Button";
 import { KeyValueList } from "./ui/KeyValueList";
 import { Message } from "./ui/Message";
@@ -12,16 +21,22 @@ import { Stepper } from "./ui/Stepper";
 interface PreviewApprovalProps {
   job: JobDetail;
   isCreatingPix: boolean;
+  isPayingWithCredits?: boolean;
   actionError: string | null;
   onGeneratePix: () => void;
+  onPayWithCredits?: () => void;
 }
 
 export function PreviewApproval({
   job,
   isCreatingPix,
+  isPayingWithCredits = false,
   actionError,
   onGeneratePix,
+  onPayWithCredits,
 }: PreviewApprovalProps) {
+  const { user } = useAuth();
+  const { config } = useAppConfig();
   const [zoomFrame, setZoomFrame] = useState<JobFrameItem | null>(null);
 
   const isPreviewing = job.status === "PREVIEWING";
@@ -43,7 +58,7 @@ export function PreviewApproval({
   const sceneSummaryLine = report
     ? [
         report.render_engine === "CYCLES" ? "Cycles" : report.render_engine,
-        `Blender ${report.file_blender_version || report.blender_version}`,
+        `Blender ${formatBlenderVersion(report.file_blender_version || report.blender_version)}`,
         effectiveResX && effectiveResY ? `${effectiveResX} × ${effectiveResY}` : null,
         totalFrames === 1 ? "1\u00A0quadro" : `${totalFrames}\u00A0quadros`,
       ]
@@ -211,18 +226,59 @@ export function PreviewApproval({
 
             <KeyValueList items={kvItems} />
 
-            <Button
-              type="button"
-              variant="primary"
-              loading={isCreatingPix}
-              onClick={onGeneratePix}
-            >
-              Aprovar e pagar com Pix
-            </Button>
+            {user &&
+            onPayWithCredits &&
+            job.quoted_price_cents != null &&
+            user.credit_balance_centavos >= job.quoted_price_cents ? (
+              <>
+                <Button
+                  type="button"
+                  variant="primary"
+                  loading={isPayingWithCredits}
+                  disabled={isCreatingPix}
+                  onClick={onPayWithCredits}
+                >
+                  Pagar com créditos ({formatBrlFromCents(job.quoted_price_cents)})
+                </Button>
+                <p className="caption">
+                  Seu saldo atual: {formatBrlFromCents(user.credit_balance_centavos)} (restará{" "}
+                  {formatBrlFromCents(user.credit_balance_centavos - job.quoted_price_cents)}).
+                </p>
+                <button
+                  type="button"
+                  className="quote__sublink"
+                  disabled={isCreatingPix || isPayingWithCredits}
+                  onClick={onGeneratePix}
+                >
+                  {isCreatingPix ? "Gerando Pix..." : "Ou pagar este pedido via Pix avulso"}
+                </button>
+              </>
+            ) : (
+              <>
+                <Button
+                  type="button"
+                  variant="primary"
+                  loading={isCreatingPix}
+                  onClick={onGeneratePix}
+                >
+                  Aprovar e pagar com Pix
+                </Button>
 
-            <p className="caption">
-              Liberação automática após o Pix. Arquivos disponíveis por 24 h.
-            </p>
+                {user ? (
+                  <p className="caption">
+                    Saldo atual: {formatBrlFromCents(user.credit_balance_centavos)}.{" "}
+                    <Link to="/conta/creditos" className="quote__inline-link">
+                      Recarregar créditos
+                    </Link>
+                  </p>
+                ) : (
+                  <p className="caption">
+                    Liberação automática após o Pix. Arquivos disponíveis por{" "}
+                    {formatHoursPt(config.retention_hours)}.
+                  </p>
+                )}
+              </>
+            )}
           </section>
         </aside>
       </div>

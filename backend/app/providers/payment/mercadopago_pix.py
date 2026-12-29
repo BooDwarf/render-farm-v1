@@ -190,10 +190,12 @@ class MercadoPagoPixGateway(PaymentGateway):
             except ValueError:
                 paid_at = None
 
+        amount = data.get("transaction_amount")
         return PixStatusResult(
             external_payment_id=str(data.get("id", external_payment_id)),
             status=mapped_status,
             paid_at=paid_at,
+            amount_cents=round(float(amount) * 100) if amount is not None else None,
             raw_payload=data,
         )
 

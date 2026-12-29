@@ -68,3 +68,12 @@ Time: 00:08.70 (Saving: 00:00.20)
 
 def test_parse_pure_cycles_returns_none_when_no_timing_lines() -> None:
     assert parse_pure_cycles_render_time("Blender quit\nNo timing here\n") is None
+
+
+def test_uses_the_worker_measurement_when_blender_prints_no_progress_lines() -> None:
+    stdout = "Blender 5.3.0\n<<<RENDER_SEC 3.2500>>>\n<<<FRAME_DONE 1>>>\n"
+
+    parsed = parse_pure_cycles_render_time(stdout, frame_number=1)
+
+    assert parsed is not None
+    assert parsed.pure_render_sec == 3.25

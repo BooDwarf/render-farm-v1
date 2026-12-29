@@ -167,7 +167,7 @@ class LocalStorageProvider(StorageProvider):
                 return 1
             files = [p for p in target_dir.rglob("*") if p.is_file()]
             count = len(files)
-            shutil.rmtree(target_dir, ignore_errors=True)
+            shutil.rmtree(target_dir)
             return count
 
         return await asyncio.to_thread(_purge_tree)
